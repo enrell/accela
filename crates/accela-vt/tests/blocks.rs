@@ -239,6 +239,35 @@ fn abandoned_prompts_are_no_commands_but_can_be_jumped_to() {
 }
 
 #[test]
+fn an_end_without_a_status_from_a_shell_that_knows_better() {
+    let typed = |t: &mut Term| t.feed(format!("rm -rf /\r\n\x1b]133;D\x07{PROMPT}").as_bytes());
+    // kitty's and ghostty's zsh integration: that's how Ctrl+C looks.
+    let mut t = term(40, 12);
+    run(&mut t, "ls", "x\r\n", 0);
+    typed(&mut t);
+    assert_eq!(history(&t), hist([("ls", "x")]));
+    // Windows Terminal's PowerShell prompt, which can't report starts either.
+    let mut t = term(40, 12);
+    t.feed(format!("{PROMPT}ls").as_bytes());
+    t.notify_enter();
+    t.feed(format!("\r\nx\r\n\x1b]133;D;0\x07{PROMPT}").as_bytes());
+    typed(&mut t);
+    assert_eq!(history(&t), hist([("ls", "x")]));
+    // bash at its very first prompt, before anything is known about it.
+    let mut t = term(40, 12);
+    t.feed(format!("{PROMPT}rm -rf /^C\r\n\x1b]133;D;130\x07{PROMPT}").as_bytes());
+    assert_eq!(history(&t), []);
+    let mut t = term(40, 12);
+    t.feed(b"\x1b]633;A\x07$ \x1b]633;B\x07rm -rf /^C\r\n\x1b]633;D\x07");
+    assert_eq!(history(&t), []);
+    // cmd.exe started from such a shell doesn't know better.
+    let mut t = term(40, 12);
+    run(&mut t, "ls", "x\r\n", 0);
+    t.feed(format!("cmd\r\n\x1b]133;C\x07{CMD}dir\r\nfile\r\n{CMD}").as_bytes());
+    assert_eq!(history(&t), hist([("ls", "x"), ("cmd", ""), ("dir", "file")]));
+}
+
+#[test]
 fn a_shell_inside_a_command() {
     // ssh (or a plain `bash`) with integration on the other side too.
     let mut t = term(40, 12);

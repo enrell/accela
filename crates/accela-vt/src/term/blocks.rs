@@ -118,6 +118,8 @@ pub(super) struct Blocks {
     cmdline: Option<String>,
     /// The shell reports when a command starts (133;C). cmd.exe can't: it only has PROMPT.
     announces_start: bool,
+    /// The shell says how commands ended (133;D;0). cmd.exe can't do that either.
+    gives_status: bool,
     /// Scratch for [`Blocks::unpin`]: (prompt, output, end) before the rows moved.
     before: Vec<(u64, Option<u64>, Option<u64>)>,
 }
@@ -215,10 +217,9 @@ impl State {
                 self.command_start(explicit);
             }
             b"D" => {
-                let code = args.first().filter(|c| !c.is_empty());
                 // Windows reports NTSTATUS codes as unsigned: keep their bits.
-                let exit = code.and_then(|c| std::str::from_utf8(c).ok()?.parse::<i64>().ok()).map(|c| c as i32);
-                self.command_end(exit, code.is_some() || vscode);
+                let exit = args.first().and_then(|c| std::str::from_utf8(c).ok()?.parse::<i64>().ok());
+                self.command_end(exit.map(|c| c as i32), vscode);
             }
             b"E" if vscode => {
                 let Some(text) = args.first().and_then(|t| clean_command(&vscode_unescape(t))) else { return };
@@ -372,13 +373,24 @@ impl State {
         self.events.push(Event::CommandStarted { id: b.id });
     }
 
-    /// `definite`: the shell is known to report starts, or this end carries a status.
-    fn command_end(&mut self, exit: Option<i32>, definite: bool) {
-        match self.blocks.list.back().map(|b| b.state) {
+    fn command_end(&mut self, exit: Option<i32>, vscode: bool) {
+        let state = self.blocks.list.back().map(|b| b.state);
+        // No start was reported. Either nothing ran (Ctrl+C, empty Enter) or this shell never
+        // reports it, like cmd.exe. What it did so far tells which.
+        let nothing_ran = match exit {
+            Some(130) => true,
+            Some(_) => self.blocks.announces_start,
+            None => vscode || self.blocks.gives_status,
+        };
+        if exit.is_some() {
+            self.blocks.gives_status = true;
+        } else if state == Some(CommandState::Running) {
+            // The command turned out to be another shell, one that can't tell.
+            (self.blocks.gives_status, self.blocks.announces_start) = (false, false);
+        }
+        match state {
             Some(CommandState::Running) => self.finish_command(exit),
-            // No start was reported. Either nothing ran (Ctrl+C, empty Enter) or this shell
-            // never reports it: PROMPT in cmd.exe, whose end doesn't carry a status either.
-            Some(CommandState::Prompt) if !self.blocks.announces_start || !definite => {
+            Some(CommandState::Prompt) if !nothing_ran => {
                 let i = self.blocks.list.len() - 1;
                 let command = self.blocks.cmdline.take().or_else(|| self.typed_line(i));
                 if command.is_some() {

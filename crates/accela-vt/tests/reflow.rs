@@ -127,6 +127,27 @@ fn spaces_at_a_soft_wrap_survive_reflow_from_the_scrollback() {
 }
 
 #[test]
+fn a_line_that_ends_at_the_new_margin_is_not_overwritten() {
+    // The cursor is past the last column, waiting to wrap, before or after the resize.
+    for (before, after) in [((10, 3), (5, 3)), ((5, 3), (10, 3)), ((5, 3), (5, 4)), ((5, 3), (3, 3))] {
+        let mut t = term(before.0, before.1);
+        t.feed(b"12345");
+        t.resize(after.0, after.1);
+        t.feed(b"678");
+        t.resize(20, 3);
+        assert_eq!(t.screen_text()[0], "12345678", "{before:?} to {after:?}");
+    }
+    // The same with a space just typed.
+    let mut t = term(10, 3);
+    t.feed(b"1234 ");
+    t.resize(5, 3);
+    t.feed(b"678");
+    assert_eq!(t.screen_text(), ["1234", "678", ""]);
+    t.resize(20, 3);
+    assert_eq!(t.screen_text()[0], "1234 678");
+}
+
+#[test]
 fn line_ids_hold_without_scrollback() {
     let mut t = Term::with_scrollback(10, 3, 0);
     t.feed(b"a\r\nb\r\nc");

@@ -1748,3 +1748,75 @@ fn notify_frame_changed(handle: HWND) {
         .log_err();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXTENDED: isize = (KF_EXTENDED as isize) << 16;
+
+    fn parse(vkey: VIRTUAL_KEY, flags: isize, modifiers: Modifiers) -> Keystroke {
+        let scan_code = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_VSC) };
+        parse_normal_key(vkey, LPARAM((scan_code as isize) << 16 | flags), modifiers).unwrap()
+    }
+
+    #[test]
+    fn keypad_keys_are_not_the_main_keys() {
+        for (vkey, flags, key, key_char) in [
+            (VK_NUMPAD0, 0, "kp_0", Some("0")),
+            (VK_NUMPAD7, 0, "kp_7", Some("7")),
+            (VK_RETURN, EXTENDED, "kp_enter", None),
+            (VK_RETURN, 0, "enter", None),
+            (VK_ADD, 0, "add", Some("+")),
+            (VK_SUBTRACT, 0, "subtract", Some("-")),
+            (VK_MULTIPLY, 0, "multiply", Some("*")),
+            (VK_DIVIDE, EXTENDED, "divide", Some("/")),
+            (VK_7, 0, "7", Some("7")),
+            // Num Lock off.
+            (VK_HOME, 0, "home", None),
+            (VK_CLEAR, 0, "begin", None),
+        ] {
+            let keystroke = parse(vkey, flags, Modifiers::default());
+            assert_eq!(keystroke.key, key);
+            assert_eq!(keystroke.key_char.as_deref(), key_char, "{key}");
+        }
+        assert_eq!(parse(VK_DECIMAL, 0, Modifiers::default()).key, "decimal");
+    }
+
+    #[test]
+    fn key_char_is_what_the_key_types() {
+        let shift = parse(VK_A, 0, Modifiers::shift());
+        assert_eq!(
+            (shift.key.as_str(), shift.key_char.as_deref()),
+            ("a", Some("A"))
+        );
+        let space = parse(VK_SPACE, 0, Modifiers::default());
+        assert_eq!(
+            (space.key.as_str(), space.key_char.as_deref()),
+            ("space", Some(" "))
+        );
+        for vkey in [VK_SPACE, VK_A, VK_OEM_4, VK_1] {
+            let keystroke = parse(vkey, 0, Modifiers::control());
+            assert_eq!(keystroke.key_char, None, "ctrl-{}", keystroke.key);
+            assert!(keystroke.modifiers.control);
+        }
+        let alt = parse(VK_X, 0, Modifiers::alt());
+        assert_eq!((alt.key.as_str(), alt.modifiers), ("x", Modifiers::alt()));
+    }
+
+    #[test]
+    fn keys_that_complete_a_dead_key() {
+        let key = |source: &str, key_char: Option<&str>| Keystroke {
+            key_char: key_char.map(str::to_owned),
+            ..Keystroke::parse(source).unwrap()
+        };
+        assert!(completes_dead_key(&key("a", Some("a"))));
+        assert!(completes_dead_key(&key("shift-a", Some("A"))));
+        assert!(completes_dead_key(&key("enter", None)));
+        assert!(completes_dead_key(&key("dead_~", None)));
+        assert!(!completes_dead_key(&key("left", None)));
+        assert!(!completes_dead_key(&key("f5", None)));
+        assert!(!completes_dead_key(&key("ctrl-c", None)));
+        assert!(!completes_dead_key(&key("alt-a", Some("a"))));
+    }
+}

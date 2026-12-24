@@ -836,7 +836,7 @@ impl Term {
 
         let evicted_before = s.evicted;
         let first_block = s.blocks.unpin(evicted_before);
-        let (pr, pcol) = s.reflow(&mut primary, pc.row, pc.col, cols, rows);
+        let (pr, pcol) = s.reflow(&mut primary, pc.row, pc.col + pc.pending_wrap as usize, cols, rows);
         // Re-anchor primary-screen images to their rewrapped lines; full-screen
         // (alt screen) programs redraw their images on SIGWINCH anyway.
         let remap = std::mem::take(&mut s.line_remap);
@@ -854,8 +854,9 @@ impl Term {
         });
         s.graphics.prune(s.evicted);
         pc.row = pr;
-        pc.col = pcol;
-        pc.pending_wrap = false;
+        pc.col = pcol.min(cols - 1);
+        // Text that fills its line exactly: what comes next goes below, not over its end.
+        pc.pending_wrap = pcol == cols;
 
         // Alternate screen: plain truncate/pad; full-screen apps redraw on SIGWINCH.
         alt_buf.truncate(rows);
@@ -1430,7 +1431,8 @@ impl State {
 
     // ---- reflow ----
 
-    /// Rewrap `screen` + scrollback to `cols`×`rows`. Returns the new cursor (row, col).
+    /// Rewrap `screen` + scrollback to `cols`×`rows`. Returns the new cursor (row, col). The
+    /// column, both the given and the returned one, is one past the last with a wrap pending.
     fn reflow(
         &mut self,
         screen: &mut Rows,
@@ -1467,9 +1469,11 @@ impl State {
                 let r = &mut all[i];
                 let base = cells.len();
                 members.push((i, base));
-                let take = if r.wrapped { r.cells.len() } else { r.trimmed_len() };
+                let mut take = if r.wrapped { r.cells.len() } else { r.trimmed_len() };
                 if i == cursor_abs {
                     cursor_off = Some(base + cur_col);
+                    // Blanks before the cursor are spaces somebody typed.
+                    take = take.max(cur_col);
                 }
                 marks.extend(r.marks().iter().map(|m| (base + m.col as usize, *m)));
                 for (c, s) in r.combining.drain(..) {
@@ -1548,8 +1552,7 @@ impl State {
             if let Some(off) = cursor_off
                 && off >= cells.len()
             {
-                let extra = off - cells.len();
-                new_cursor = (out.len(), (col + extra).min(cols - 1));
+                new_cursor = (out.len(), (col + off - cells.len()).min(cols));
             }
             row.cells.resize(cols, Cell::default());
             row.mark_dirty();
@@ -1584,7 +1587,7 @@ impl State {
         while screen.len() < rows {
             screen.push_back(Row::new(cols, Cell::default()));
         }
-        (new_cursor.0 - start, new_cursor.1.min(cols - 1))
+        (new_cursor.0 - start, new_cursor.1)
     }
 
     // ---- modes ----
@@ -1607,6 +1610,9 @@ impl State {
             }
             7 => self.modes.autowrap = on,
             9 => self.modes.mouse = if on { MouseTracking::X10 } else { MouseTracking::None },
+            // Curses programs reset this on the way out (`cnorm`). That gives the cursor back,
+            // it isn't a wish for a steady one: the user's own setting holds again.
+            12 if !on && !self.cursor_styled => self.modes.cursor_blink = self.default_cursor.1,
             12 => self.modes.cursor_blink = on,
             25 => self.modes.cursor_visible = on,
             47 => {

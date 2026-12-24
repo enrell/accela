@@ -1934,3 +1934,81 @@ mod dxgi {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        },
+        core::w,
+    };
+
+    fn scene() -> Scene {
+        let mut scene = Scene::default();
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(40.), ScaledPixels(30.)),
+        };
+        scene.insert_primitive(Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: rgb(0xff8800).into(),
+            border_color: transparent_black(),
+            corner_radii: Default::default(),
+            border_widths: Default::default(),
+        });
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn keeps_drawing_after_resizes_and_a_new_device() {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let scene = scene();
+        let mut renderer =
+            DirectXRenderer::new(hwnd, &DirectXDevices::new().unwrap(), true).unwrap();
+        renderer.draw(&scene).unwrap();
+        for width in [200, 1, 300] {
+            renderer
+                .resize(size(DevicePixels(width), DevicePixels(100)))
+                .unwrap();
+            renderer.draw(&scene).unwrap();
+        }
+
+        renderer.handle_device_lost(&DirectXDevices::new().unwrap());
+        assert!(!renderer.device_lost);
+        assert_eq!(renderer.resources.width, 300);
+        renderer.draw(&scene).unwrap();
+
+        // While there is no device: nothing to draw with, but nothing to crash about either.
+        renderer.device_lost = true;
+        renderer
+            .resize(size(DevicePixels(50), DevicePixels(50)))
+            .unwrap();
+        renderer.draw(&scene).unwrap();
+        renderer.device_lost = false;
+
+        drop(renderer);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+}

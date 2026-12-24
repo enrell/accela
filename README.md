@@ -1,134 +1,166 @@
 <div align="center">
 
+<img src="assets/icon.svg" alt="" width="112">
+
 # accela
 
-**A fast, GPU-rendered terminal for Linux with its own VT core.**
+**One window for all your shells. Fast, light, and good to look at.**
 
-Small when idle, quick under load, strict about what programs are allowed to do to you.
+A GPU terminal for Linux and Windows with its own VT core, tabs in a sidebar, and every
+command marked with how it went.
 
+[![ci](https://github.com/enrell/accela/actions/workflows/ci.yml/badge.svg)](https://github.com/enrell/accela/actions/workflows/ci.yml)
 [![release](https://github.com/enrell/accela/actions/workflows/release.yml/badge.svg)](https://github.com/enrell/accela/actions/workflows/release.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![platform: Linux](https://img.shields.io/badge/platform-Linux%20·%20Wayland%20·%20X11-informational)
+![platform: Linux and Windows](https://img.shields.io/badge/platform-Linux%20·%20Windows-informational)
 ![rust](https://img.shields.io/badge/rust-2024%20edition-orange)
 
-<img src="assets/screenshot.png" alt="accela showing truecolor gradients, text styles, box drawing and wide characters" width="760">
+<img src="assets/screenshot.png" alt="accela: a sidebar with grouped tabs next to split panes" width="920">
 
 </div>
 
-## Why accela
+## What you get
 
-- **Compatible.** It implements the whole `xterm-256color` terminfo entry, checked capability by
-  capability against the entry installed on the machine, plus the modern protocols programs
-  expect: kitty keyboard, kitty graphics, sixel, synchronized output, hyperlinks, shell
-  integration.
-- **Light.** 45 MB of memory and **0 wakeups per second** when idle. On hybrid laptops it
-  renders on the integrated GPU and leaves the discrete one asleep.
-- **Fast.** The emulator core parses 170–460 MB/s. The app reaches about 80% of what the
-  Linux kernel PTY can deliver at all.
-- **Careful.** Nothing a program prints can turn into a command or leak your data. Every
-  buffer a program can grow has a limit.
-- **Tested.** 248 tests in about two seconds, 93% line coverage in the core, a fuzzer in
-  every run, and real programs (vim, neovim, htop, btop, fish…) driven end to end.
+- **A sidebar instead of a tab strip.** Each tab shows what is running, where, on which git
+  branch, how far along it is and, if you were elsewhere, whether it worked. Group tabs, color
+  them, drag them around, drop one on a pane to split. Collapse the sidebar to icons, or hide it.
+- **Commands, not just text.** Shell integration turns itself on for bash, zsh, fish,
+  PowerShell and cmd. Every prompt gets a mark (failed? how long?), the command stays pinned
+  while you scroll its output, one key copies that output, another jumps between commands.
+- **Everything from the keyboard.** A command palette for every action, tab and recent folder;
+  one-letter hints to open or copy any link, path or hash on screen; type in every pane at once.
+- **34 themes** with live preview, each styling the whole window, following the system's light
+  and dark mode if you want. Settings have a screen, and the file it edits stays yours.
+- **It picks up where you left off.** Tabs, groups, splits and folders come back. Running
+  `accela` again adds a tab to the window you already have.
+- **Light.** 0 wakeups per second when idle, one small binary, nothing in the background, no
+  account, no telemetry, no network.
+- **Compatible.** The whole `xterm-256color` terminfo entry, checked capability by capability,
+  plus kitty keyboard and graphics, sixel, synchronized output and hyperlinks.
+- **Careful.** Nothing a program prints can turn into a command or leak your data.
 
-It has tabs, splits, scrollback search, a configurable keymap, IME input, inline images and
-clickable links, and nothing else running in the background.
+The same on both systems: the Windows version isn't a port of some of it, it's the same
+program with the same tests.
 
 ## Install
 
-### From a release
+### Windows
 
-Each release ships a tarball per architecture, a `SHA256SUMS` file and a signed build
-provenance attestation.
+Windows 10 1809 or later, x64 or ARM64. From the [latest release](https://github.com/enrell/accela/releases/latest):
+
+- `accela-v*-setup.exe` installs for your user, without administrator rights: Start Menu,
+  "Open in accela" in the folder menu, and `accela` in PATH.
+- `accela-v*-windows-msvc.zip` is portable: unpack and run `accela.exe`. `install.ps1` inside
+  does what the installer does.
+
+Both bring Microsoft's current console host (`conpty.dll`, `OpenConsole.exe`), so images,
+colors and keys work the same on every Windows version. The binaries aren't signed with a paid
+certificate, so SmartScreen may ask the first time; verify them as shown below.
+
+### Linux
+
+x86_64 and ARM64, Wayland and X11.
+
+```sh
+sudo apt install ./accela_*_amd64.deb            # Debian, Ubuntu
+```
 
 ```sh
 tar -xzf accela-v*-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 accela-v*/accela ~/.local/bin/accela
+accela-v*/install.sh                             # any distribution, into ~/.local
 ```
 
-To check that an archive was built by this repository's release workflow:
+### Verify a download
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-gh attestation verify accela-v*-x86_64-unknown-linux-gnu.tar.gz --repo enrell/accela
+gh attestation verify accela-v*-setup.exe --repo enrell/accela
 ```
 
 ### From source
 
-You need Rust (the version is pinned in `rust-toolchain.toml`; `rustup` picks it up) and the
-development packages for xkbcommon, Wayland, fontconfig and Vulkan. On Debian or Ubuntu:
+You need Rust (`rustup` picks the version pinned in `rust-toolchain.toml`). On Windows, also the
+Visual Studio Build Tools with the C++ workload. On Debian or Ubuntu:
 
 ```sh
 sudo apt install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
     libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev libvulkan-dev
-
-git clone https://github.com/enrell/accela && cd accela
-scripts/install.sh      # release build into ~/.local/bin, plus a menu entry
 ```
-
-## Usage
 
 ```sh
-accela                          # your shell ($ACCELA_SHELL > `shell` in the config > $SHELL)
-accela -d ~/projects -e htop    # starting directory and command
+git clone https://github.com/enrell/accela && cd accela
+scripts/install.sh          # Linux
+scripts\install.ps1         # Windows
 ```
+
+## Use
+
+`Ctrl+Shift+P` finds everything. The rest is for your fingers:
 
 | Shortcut | Action |
 |---|---|
-| Ctrl+Shift+T | new tab, in the current directory |
-| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+Shift+PageDown/PageUp | next / previous tab (click a tab to switch, middle-click to close) |
-| Ctrl+Shift+Alt+PageUp/PageDown | move the tab left / right (or drag it) |
-| Ctrl+Shift+D / Ctrl+Shift+E | split side by side / top and bottom |
-| Ctrl+Shift+H/J/K/L | focus the pane to the left / below / above / right |
-| Ctrl+Shift+Alt+H/J/K/L | resize the pane (or drag the divider) |
-| Ctrl+Shift+W | close the pane (exiting the shell closes it too) |
-| Ctrl+Shift+N | new window in the current directory (OSC 7) |
-| Ctrl+Shift+F | search the scrollback: Enter = previous, Shift+Enter = next, Esc closes |
-| Ctrl+Shift+C / Ctrl+Shift+V | copy / paste |
-| Shift+Insert, middle button | paste the primary selection |
-| Shift+PageUp/PageDown/Home/End | scroll the history |
-| Ctrl+Shift+↑ / ↓ | jump to the previous / next prompt (OSC 133) |
-| Ctrl+= / Ctrl+- / Ctrl+0 | zoom |
-| Ctrl+click | open a link (OSC 8, or a URL in the text) |
-| double / triple click, Alt+drag | select a word / a line / a block |
-| Shift + mouse | select even when the program has captured the mouse |
+| Ctrl+Shift+P | command palette |
+| Ctrl+Shift+A | go to a tab or a recent folder |
+| Ctrl+Shift+T | new tab here (Ctrl+Shift+Alt+T picks the shell) |
+| Alt+1 … Alt+8, Alt+9 | jump to a tab, to the last one (hold Alt to see the numbers) |
+| Ctrl+Tab, Ctrl+Shift+Tab | next, previous tab |
+| Ctrl+Shift+D / Ctrl+Shift+E | split right / down |
+| Ctrl+Shift+H/J/K/L | focus the pane to the left / below / above / right (with Alt: resize) |
+| Ctrl+Shift+Enter | maximize the pane, and back |
+| Ctrl+Shift+W / Ctrl+Shift+Z | close the pane / reopen the last closed tab |
+| Ctrl+Shift+B | sidebar: full or icons only (with Alt: hide) |
+| Ctrl+Shift+G / Ctrl+Shift+R | group the tab / rename it |
+| Ctrl+Shift+↑ / ↓ | jump between commands |
+| Ctrl+Shift+Y | copy the last command's output |
+| Ctrl+Shift+O | hints: a letter for every link, path, hash and address on screen |
+| Ctrl+Shift+F | find in the scrollback |
+| Ctrl+Shift+C / Ctrl+Shift+V | copy / paste (on Windows also Ctrl+C with a selection, and Ctrl+V) |
+| Ctrl+Shift+I | type in every pane of the tab |
+| Ctrl+, | settings |
+| Ctrl+click | open a link |
 
-A scrollbar appears on the right when there is history; click or drag it.
+Double click selects a word, triple a line, Alt+drag a block. Shift selects even when the
+program has captured the mouse. Right click has the rest.
 
-Search is smart-case ("error" finds "Error"; "Error" does not find "error"), matches text
-that crosses soft line wraps, and highlights every occurrence. If text is selected when
-search opens, it becomes the query.
-
-## Configuration
-
-`~/.config/accela/config` (or `$ACCELA_CONFIG`). An invalid value prints a warning and falls
-back to the default, so the terminal always opens.
-
-```ini
-font_family = JetBrainsMono Nerd Font Mono
-font_size = 15
-line_height = 1.25
-padding = 6
-scrollback = 10000
-cursor_blink = true
-bold_is_bright = false
-gpu = auto              # auto (integrated on hybrid laptops) | discrete | any
-background = #1a1b26
-foreground = #c0caf5
-color1 = #f7768e        # color0 … color255
-
-# bind = <keys> <action>  |  <keys> none (hands the key back to the program)  |  clear
-bind = alt+t new_tab
-bind = ctrl+shift+w none
+```sh
+accela                          # a window, or a tab in the one you have
+accela ~/projects               # there
+accela -d ~/projects -e htop    # one program instead of a shell
+accela -p fish --window         # another shell, in a new window
 ```
 
-Actions: `new_tab`, `new_window`, `close_pane`, `split_right`, `split_down`,
-`focus_left/down/up/right`, `resize_left/down/up/right`, `next_tab`, `prev_tab`,
-`move_tab_left`, `move_tab_right`, `copy`, `paste`, `paste_primary`, `search`, `zoom_in`,
-`zoom_out`, `zoom_reset`, `scroll_page_up`, `scroll_page_down`, `scroll_top`,
-`scroll_bottom`, `prev_prompt`, `next_prompt`. Modifiers: `ctrl`, `shift`, `alt`, `super`.
+## Configure
 
-`ACCELA_DEBUG_KEYS=1 accela` prints every key that arrives to stderr, which helps when the
-compositor is swallowing a shortcut.
+Settings (`Ctrl+,`) edits `~/.config/accela/config`, or `%APPDATA%\accela\config` on Windows.
+Change it by hand if you prefer: it applies when saved, and mistakes are reported in the window
+and ignored. `accela --default-config` prints every option with its default.
+
+```ini
+theme = light:github-light, dark:tokyo-night    # accela --list-themes
+font_family = JetBrains Mono
+font_size = 14
+opacity = 0.95
+sidebar = rail                                  # expanded, rail, hidden
+notify_after = 30                               # seconds; tells you when long commands end
+background = #101014                            # over the theme; also color0 … color255
+
+# bind = <keys> <action>  |  <keys> none (gives the keys back to programs)  |  clear
+bind = alt+t new_tab                            # accela --list-actions
+bind = ctrl+shift+w none
+
+# More entries for the new-tab menu
+profile = Python: python3 -q
+```
+
+On Linux `gpu` chooses between the GPUs of a hybrid laptop (`auto` is the integrated one), and
+so it does on Windows.
+
+### Shell integration
+
+Nothing to install: accela starts your shell with it, after your own startup files and without
+changing them. It adds no processes and well under a millisecond to a prompt. `shell_integration
+= false` turns it off. Shells that already announce their prompts (Nushell, fish 4, or your own
+setup with OSC 133) are left alone. Over SSH, use the shell's own support for OSC 133.
 
 ## Compatibility
 

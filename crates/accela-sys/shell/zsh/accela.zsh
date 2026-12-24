@@ -10,7 +10,7 @@
 
 typeset -g __accela_pwd=
 typeset -gi __accela_ran=0 __accela_marks=1
-typeset -ga precmd_functions
+typeset -ga precmd_functions __accela_periodic
 precmd_functions+=(__accela_init)
 # See __accela_init. zsh reads PERIOD before it calls the precmd hooks.
 (( ${PERIOD:-0} > 0 )) || typeset -g PERIOD=1
@@ -22,7 +22,12 @@ __accela_init() {
     builtin emulate -L zsh -o no_aliases -o no_warn_create_global
     precmd_functions=(__accela_done ${precmd_functions:#__accela_init} __accela_precmd)
     preexec_functions=(__accela_preexec $preexec_functions)
-    periodic_functions+=(__accela_first)
+    if [[ "$PERIOD" == 1 ]]; then
+        # Ours, so the user's own hooks aren't due.
+        __accela_periodic=($periodic_functions) periodic_functions=(__accela_first)
+    else
+        periodic_functions+=(__accela_first)
+    fi
     # Scripts for other terminals that mark prompts no matter where they run, and
     # powerlevel10k when it is told to do so.
     if [[ -n "${ITERM_SHELL_INTEGRATION_INSTALLED-}" || "$PS1" == *$'\e]133;'* ]] ||
@@ -34,9 +39,10 @@ __accela_init() {
 
 __accela_first() {
     builtin emulate -L zsh -o no_aliases -o no_warn_create_global
-    periodic_functions=(${periodic_functions:#__accela_first})
+    periodic_functions=($__accela_periodic ${periodic_functions:#__accela_first})
     (( $#periodic_functions )) || builtin unset periodic_functions
     [[ "$PERIOD" != 1 ]] || builtin unset PERIOD
+    builtin unset __accela_periodic
     __accela_precmd
 }
 

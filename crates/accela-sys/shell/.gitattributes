@@ -1,0 +1,2 @@
+# Embedded in the binary and run by shells that take a carriage return literally.
+* text eol=lf

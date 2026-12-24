@@ -55,13 +55,18 @@ jobs:
         run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
       - name: Tests of the core, the PTY and the system layer
         run: cargo test --locked -p accela-vt -p accela-pty -p accela-sys
+      # One failure must not hide the next: every step below runs whatever happened before.
       - name: Lints
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests of the app and end to end
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p accela -p accela-e2e
       - name: Build the app
+        if: ${{ !cancelled() }}
         run: cargo build --locked --release -p accela
       - name: Run it
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: ./scripts/windows-smoke.ps1 -Exe target/release/accela.exe -Out smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

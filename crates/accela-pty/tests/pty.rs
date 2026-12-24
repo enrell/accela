@@ -4,7 +4,9 @@
 #![cfg(unix)]
 
 use accela_pty::{Command, Pty, PtyReader};
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -240,21 +242,21 @@ fn the_session_ends_with_the_shell_even_if_a_job_stays_behind() {
 }
 
 #[test]
-fn noisy_jobs_cannot_keep_the_session_open() {
-    let mut p = Pty::spawn(&with_job("yes & yes & yes & yes", "read x"), 80, 24).unwrap();
-    let mut r = p.reader().unwrap();
-    read_until(&mut r, "y\r\ny");
+fn a_noisy_job_cannot_keep_the_session_open() {
+    let mut p = Pty::spawn(&sh("read x"), 80, 24).unwrap();
+    // The test is the job: it has the terminal open and never runs out of things to say.
+    let tty = format!("/proc/{}/fd/0", p.pid());
+    let mut job = File::options().write(true).custom_flags(libc::O_NOCTTY).open(tty).unwrap();
     p.writer().unwrap().write_all(b"\n").unwrap();
     p.wait().unwrap();
-    let mut len = 0;
-    while let n @ 1.. = r.read(&mut [0; 512]).unwrap() {
-        len += n;
-        assert!(len < 100_000, "this would go on forever");
-        // Slower than they are, as a busy window is: there is always more to read.
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(1) {
-            std::thread::yield_now();
+    let (mut r, mut len) = (p.reader().unwrap(), 0);
+    loop {
+        job.write_all(&[b'y'; 1000]).unwrap();
+        match r.read(&mut [0; 4096]).unwrap() {
+            0 => break,
+            n => len += n,
         }
+        assert!(len < 100_000, "this would go on forever");
     }
 }
 

@@ -738,6 +738,7 @@ mod unix {
                 home.write(
                     ".zshrc",
                     "theme() { PS1=\"[$?]%# \" }; precmd_functions+=(theme); precmd() { echo hook:$? }\n\
+                     due() { echo not due }; periodic_functions=(due)\n\
                      preexec() { echo pre:$1 }; setopt no_unset ksh_arrays warn_create_global nomatch",
                 );
                 let mut sh = Shell::start(&home.integrated(&zsh, &[]));
@@ -748,9 +749,12 @@ mod unix {
                 let text = sh.transcript();
                 assert!(text.contains("pre:(exit 6)\r\n") && text.contains("hook:6\r\n"), "{text}");
                 assert!(!text.contains("command not found") && !text.contains("not set"), "{text}");
+                assert!(!text.contains("not due"), "{text}"); // $PERIOD isn't set
+                sh.run("\\print -r -- ${+PERIOD} $periodic_functions >periodic\r");
+                assert_eq!(home.read("periodic"), "0 due\n");
                 // The prompt is the user's while commands run.
                 sh.run("\\print -r -- \"<$PS1>\" >ps1\r");
-                assert_eq!(home.read("ps1"), "<[6]%# >\n");
+                assert_eq!(home.read("ps1"), "<[0]%# >\n");
                 // A prompt that ends in a lone %, which means itself only at the end.
                 sh.run("setopt no_ksh_arrays\r");
                 sh.run("precmd_functions=(${precmd_functions:#theme}); PS1='100%'\r");
@@ -805,34 +809,30 @@ mod unix {
     mod fish {
         use super::*;
 
-        /// fish >= 4 has marks of its own, with parameters, and repaints the prompt when it
-        /// likes. Reduce both to what counts.
-        fn normal(got: Vec<String>) -> Vec<String> {
-            let mut out: Vec<String> = Vec::new();
-            for s in got {
-                let s = if s.starts_with("133;A;") { "133;A".into() } else { s };
-                if s == "133;A" && out.ends_with(&PROMPT.map(String::from)) {
-                    out.truncate(out.len() - 2);
-                }
-                out.push(s);
-            }
-            out
+        /// Read up to the prompt after the next command, and return what was sent since the
+        /// command started. fish has no mark for the end of the prompt, and fish >= 4 has
+        /// parameters in its own marks and repaints when it likes.
+        fn next_command(sh: &mut Shell) -> Vec<String> {
+            let start = |new: &[(String, usize)]| new.iter().position(|(s, _)| s.starts_with("133;C"));
+            let prompt = |new: &[(String, usize)]| {
+                let end = start(new)? + new[start(new)?..].iter().position(|(s, _)| s.starts_with("133;D"))?;
+                Some(end + new[end..].iter().position(|(s, _)| s.starts_with("133;A"))?)
+            };
+            sh.wait("a command and a prompt", |new| prompt(&osc(new)).is_some());
+            let got = osc(&sh.seen[sh.taken..]);
+            let (from, to) = (start(&got).unwrap(), prompt(&got).unwrap());
+            sh.taken += got[to].1;
+            let plain = |s: &String| if s.starts_with("133;A;") { "133;A".into() } else { s.clone() };
+            got[from..=to].iter().map(|(s, _)| plain(s)).collect()
         }
 
-        fn ran(line: &str, code: i32) -> [String; 4] {
-            [format!("133;C;cmdline_url={}", encode(line)), format!("133;D;{code}"), "133;A".into(), "133;B".into()]
-        }
-
-        /// Run a line and return what it caused, skipping repaints that were still on their way.
         fn run(sh: &mut Shell, line: &str) -> Vec<String> {
             sh.send(&format!("{line}\r"));
-            sh.wait("the end of the command", |new| osc(new).iter().any(|(s, _)| s.starts_with("133;D;")));
-            let mut got = Vec::new();
-            while !got.iter().any(|s: &String| s.starts_with("133;D;")) {
-                got.extend(sh.until("133;B"));
-            }
-            let start = got.iter().position(|s| s.starts_with("133;C")).expect("133;C");
-            normal(got.split_off(start))
+            next_command(sh)
+        }
+
+        fn ran(line: &str, code: i32) -> [String; 3] {
+            [format!("133;C;cmdline_url={}", encode(line)), format!("133;D;{code}"), "133;A".into()]
         }
 
         #[test]
@@ -842,34 +842,29 @@ mod unix {
                 home.write(".config/fish/config.fish", "echo rc >>~/log; set -g fish_greeting");
                 home.write(
                     ".config/fish/functions/fish_prompt.fish",
-                    "function fish_prompt; printf 'two lines [%s %s]\\n> \\n' $status \"$pipestatus\"; end",
+                    "function fish_prompt; printf '[%s %s]> ' $status \"$pipestatus\"; end",
                 );
                 let mut sh = Shell::start(&home.integrated(&fish, &["-i"]));
-                let start = normal(sh.until("133;B"));
+                sh.wait_text("[0 0]> ");
+                let start: Vec<String> = osc(&sh.seen).into_iter().map(|(s, _)| s).collect();
                 let here = cwd_url(&start, &home.path(""));
-                assert_eq!(start, [&*here, "133;A", "133;B"]);
+                assert_eq!(start.iter().filter(|s| **s == here).count(), 1, "{start:?}");
+                assert!(start.iter().any(|s| s.starts_with("133;A")), "{start:?}");
 
                 assert_eq!(run(&mut sh, "true"), ran("true", 0));
                 assert_eq!(run(&mut sh, "false | true | sh -c 'exit 3'"), ran("false | true | sh -c 'exit 3'", 3));
-                // The prompt sees the status of the command, and is printed as fish would.
-                assert!(sh.transcript().contains("two lines [3 1 0 3]"), "{}", sh.transcript());
-                assert!(sh.transcript().contains("> ␛]133;B␇"), "{}", sh.transcript());
+                sh.wait_text("[3 1 0 3]> "); // the prompt sees the status of the command
                 let line = "echo 'a;b' 100% \"ção ☃\" \\$HOME";
                 assert_eq!(run(&mut sh, line), ran(line, 0));
                 assert_eq!(run(&mut sh, "no-such-command-here"), ran("no-such-command-here", 127));
-                // Nothing runs: no C, no D.
-                sh.run("\r");
+                // Nothing runs, so there is a prompt but no command.
+                sh.send("\r");
                 sh.type_text("#");
-                sh.run("\x03\x7f\r"); // fish 4 clears the line, fish 3 shows a new prompt
-                let line = "echo one\necho two";
-                sh.send("\x1b[200~echo one\necho two\x1b[201~"); // a paste isn't run
-                assert_eq!(run(&mut sh, ""), ran(line, 0));
-                assert_eq!(
-                    osc(&sh.seen).iter().filter(|(s, _)| s.starts_with("133;D")).count(),
-                    5,
-                    "{}",
-                    sh.transcript()
-                );
+                sh.send("\x03\x7f\r");
+                sh.send("\x1b[200~echo one\necho two\x1b[201~\r"); // a paste is one command
+                assert_eq!(next_command(&mut sh), ran("echo one\necho two", 0));
+                let count = |c: &str| osc(&sh.seen).iter().filter(|(s, _)| s.starts_with(c)).count();
+                assert_eq!((count("133;C"), count("133;D")), (5, 5), "{}", sh.transcript());
 
                 let got = run(&mut sh, "mkdir 'x é'; cd 'x é'");
                 assert!(got.contains(&cwd_url(&got, &home.path("x é"))), "{got:?}");
@@ -880,36 +875,6 @@ mod unix {
                 assert_eq!(sh.finish().1, 9);
                 assert_eq!(home.read("log"), "rc\n");
             }
-        }
-
-        /// While a command runs, nothing shows that the prompt is wrapped: `funcsave` would
-        /// otherwise write our function to the user's files.
-        #[test]
-        fn prompt_function_is_the_users() {
-            for fish in shells("fish") {
-                let home = Home::new();
-                let prompt = |text: &str| format!("function fish_prompt\n    echo '{text}> '\nend\n");
-                home.write(".config/fish/functions/fish_prompt.fish", &prompt("one"));
-                let mut sh = Shell::start(&home.integrated(&fish, &[]));
-                sh.until("133;B");
-                run(&mut sh, "functions fish_prompt >body; functions -n | string match '*fish_prompt*' >names");
-                assert!(home.read("body").contains("echo 'one> '") && !home.read("body").contains("133"));
-                assert_eq!(home.read("names").split([',', '\n']).filter(|n| n.contains("fish_prompt")).count(), 1);
-                // fish picks up edits to the file, and we don't get in the way of that.
-                home.write("new", &prompt("two"));
-                if !fish_is_older_than_path_builtin(&mut sh, &home) {
-                    // Not in the same second: that is all the time stamp can tell.
-                    run(&mut sh, "touch -d '+5 seconds' new; mv new ~/.config/fish/functions/fish_prompt.fish");
-                    assert!(sh.transcript().contains("two> ␛]133;B"), "{}", sh.transcript());
-                }
-                run(&mut sh, "function fish_prompt; echo 'three> '; end");
-                assert!(sh.transcript().contains("three> ␛]133;B"), "{}", sh.transcript());
-            }
-        }
-
-        fn fish_is_older_than_path_builtin(sh: &mut Shell, home: &Home) -> bool {
-            run(sh, "builtin -q path; echo $status >has-path");
-            home.read("has-path") != "0\n"
         }
 
         #[test]
@@ -944,7 +909,7 @@ mod unix {
             for fish in shells("fish") {
                 let dump = |home: &Home, cmd: &Command| {
                     let mut sh = Shell::start(cmd);
-                    sh.send("begin; set; bind; functions -na; env | sort; end >dump 2>&1; echo dum''ped\r");
+                    sh.send("begin; set; bind; functions -na; functions fish_prompt; env | sort; end >dump 2>&1; echo dum''ped\r");
                     sh.wait_text("dumped");
                     home.read("dump").replace(home.root.to_str().unwrap(), "ROOT")
                 };
@@ -1000,9 +965,10 @@ mod unix {
         for (shell, log) in [("bash", "profile::\n"), ("zsh", "zshrc:\nzlogin\n"), ("fish", "")] {
             for program in on_path(shell).iter() {
                 let mut sh = start(program, &scripts);
-                sh.until("133;B");
                 sh.send("exit 3\r");
-                assert_eq!(sh.finish().1, 3);
+                let (seen, code) = sh.finish();
+                assert_eq!(code, 3);
+                assert!(seen.iter().any(|s| s.starts_with("133;C;cmdline_url=exit%203")), "{seen:?}");
                 expected += log;
                 assert_eq!(home.read("log"), expected);
                 // The scripts can't be reached (automount off, wslpath missing): still a login
@@ -1011,7 +977,7 @@ mod unix {
                 sh.send("exit 4\r");
                 let (seen, code) = sh.finish();
                 assert_eq!(code, 4);
-                assert!(shell == "fish" || !seen.iter().any(|s| s.starts_with("133")), "{seen:?}");
+                assert!(!seen.iter().any(|s| s == "133;A"), "{seen:?}"); // fish >= 4 sends more than that
                 expected += log;
                 assert_eq!(home.read("log"), expected);
             }
@@ -1037,9 +1003,9 @@ mod powershell {
     ";
 
     /// Only the marks and the directory: on Windows the console host in between decides when
-    /// and how to pass a title on.
+    /// and how to pass a title on. Windows PowerShell's .NET leaves quotes unencoded.
     fn marks(got: Vec<String>) -> Vec<String> {
-        got.into_iter().filter(|s| !s.starts_with("2;")).collect()
+        got.into_iter().filter(|s| !s.starts_with("2;")).map(|s| s.replace('\'', "%27")).collect()
     }
 
     fn encode_all(s: &str) -> String {

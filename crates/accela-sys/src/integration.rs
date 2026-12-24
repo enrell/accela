@@ -568,6 +568,8 @@ mod tests {
     #[test]
     fn scripts_travel_well() {
         assert!(FILES.iter().find(|(n, _)| *n == POWERSHELL).unwrap().1.is_ascii());
+        // See shell/.gitattributes: bash, zsh and sh choke on Windows line endings.
+        assert!(FILES.iter().all(|(_, text)| !text.contains('\r')) && !WSL_BOOTSTRAP.contains('\r'));
         let bootstrap = wsl_bootstrap();
         assert!(!bootstrap.contains(['"', '\\', '\t']), "{bootstrap}");
         assert!(bootstrap.is_ascii() && bootstrap.len() < 2000, "{}", bootstrap.len());

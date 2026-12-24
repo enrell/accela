@@ -510,6 +510,13 @@ fn default_cursor_style() {
         assert_eq!(style(&t), (Bar, true), "{undo:?}");
     }
     assert_eq!(reply(&mut t, "\x1bP$q q\x1b\\"), "\x1bP1$r5 q\x1b\\");
+    // `cnorm` in terminfo: any program using curses leaves with it.
+    t.feed(b"\x1b[?12l\x1b[?25h");
+    assert_eq!(style(&t), (Bar, true));
+    t.feed(b"\x1b[1 q\x1b[?12l");
+    assert_eq!(style(&t), (Block, false));
+    t.feed(b"\x1b[?12h");
+    assert_eq!(style(&t), (Block, true));
     // Unknown styles are not the default.
     t.feed(b"\x1b[2 q\x1b[9 q");
     assert_eq!(style(&t), (Block, false));
