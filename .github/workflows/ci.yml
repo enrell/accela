@@ -42,7 +42,24 @@ jobs:
       - name: Format, lints and tests
         run: scripts/check.sh
 
+  # Separate from the app, whose build takes much longer: these answer in minutes.
+  windows-core:
+    name: windows (core, PTY, system)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+      - name: Tests
+        run: cargo test --locked --no-fail-fast -p accela-vt -p accela-pty -p accela-sys -p accela-e2e
+
   windows:
+    name: windows (app)
     runs-on: windows-2025
     timeout-minutes: 60
     permissions:
@@ -53,15 +70,12 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup show active-toolchain; if ($LASTEXITCODE -ne 0) { rustup toolchain install }
-      - name: Tests of the core, the PTY and the system layer
-        run: cargo test --locked -p accela-vt -p accela-pty -p accela-sys
+      - name: Tests
+        run: cargo test --locked -p accela
       # One failure must not hide the next: every step below runs whatever happened before.
       - name: Lints
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Tests of the app and end to end
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p accela -p accela-e2e
       - name: Build the app
         if: ${{ !cancelled() }}
         run: cargo build --locked --release -p accela

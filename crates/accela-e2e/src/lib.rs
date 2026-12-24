@@ -106,6 +106,15 @@ impl Session {
         let _ = self.term.take_events();
     }
 
+    /// Pump until `pred` holds or `limit` passes. Returns whether it holds.
+    pub fn settles(&mut self, limit: Duration, pred: impl Fn(&Term) -> bool) -> bool {
+        let start = Instant::now();
+        while !pred(&self.term) && !self.exited && start.elapsed() < limit {
+            self.pump(Duration::from_millis(20));
+        }
+        pred(&self.term)
+    }
+
     /// Pump until `pred` holds; panics with a screen dump on timeout.
     pub fn wait_for(&mut self, what: &str, pred: impl Fn(&Term) -> bool) {
         let start = Instant::now();

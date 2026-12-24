@@ -144,6 +144,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
 
 /// Make a directory given on the command line absolute, as seen from `base`.
 fn resolve_dir(dir: &str, base: Option<&str>) -> String {
+    // Explorer's menu entry passes "C:\Users\." because a final backslash would escape the quote.
+    let dir = match dir.strip_suffix(['.']).filter(|d| d.ends_with(['/', '\\'])) {
+        Some(root) if root.len() == 1 || root[..root.len() - 1].ends_with(':') => root,
+        Some(d) => &d[..d.len() - 1],
+        None => dir,
+    };
     let path = Path::new(dir);
     match base {
         Some(b) if path.is_relative() => Path::new(b).join(path).to_string_lossy().into_owned(),
@@ -537,6 +543,10 @@ mod tests {
     fn directories_resolve_against_the_caller() {
         assert_eq!(resolve_dir("/abs", Some("/home/me")), "/abs");
         assert_eq!(resolve_dir("proj", None), "proj");
+        assert_eq!(resolve_dir(r"C:\Users\me\.", None), r"C:\Users\me");
+        assert_eq!(resolve_dir(r"C:\.", None), r"C:\", "a bare drive letter means something else");
+        assert_eq!(resolve_dir("/.", None), "/");
+        assert_eq!(resolve_dir("dir.", None), "dir.");
         if cfg!(unix) {
             assert_eq!(resolve_dir("proj", Some("/home/me")), "/home/me/proj");
         }

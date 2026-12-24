@@ -5,6 +5,7 @@
 
 use accela_e2e::{Session, require};
 use accela_vt::input::{Key, Mods};
+use std::time::Duration;
 
 const CTRL: Mods = Mods { ctrl: true, ..Mods::NONE };
 
@@ -97,9 +98,15 @@ fn less_paging_and_resize() {
     let mut s = Session::spawn("/bin/sh", &["-c", "seq 1 500 | less"], 40, 10);
     s.wait_for("first page", |t| t.screen_text()[0] == "1");
     s.type_text("G");
-    s.wait_text("500");
+    // The whole page, prompt included: a resize while it's still drawing is lost on less.
+    s.wait_for("last page", |t| t.screen_text()[8] == "500" && t.screen_text()[9] == "(END)");
     s.resize(50, 20);
-    // less drops typeahead while handling SIGWINCH: wait for the redraw first.
+    // less misses a SIGWINCH that arrives just before it waits for a key: tell it again. It
+    // also drops typeahead while handling one, so wait for the redraw.
+    if !s.settles(Duration::from_secs(1), |t| t.screen_text()[19] == "(END)") {
+        s.resize(50, 19);
+        s.resize(50, 20);
+    }
     s.wait_for("redraw at new size", |t| t.screen_text()[19] == "(END)");
     s.type_text("g");
     s.wait_for("top after resize", |t| t.screen_text()[0] == "1" && t.screen_text().iter().any(|l| l == "19"));

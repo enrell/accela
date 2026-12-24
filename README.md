@@ -172,14 +172,14 @@ keypad in application mode) and the 26 line-drawing characters (`acsc`), with no
 | Area | Support |
 |---|---|
 | Base | VT100/VT220/xterm: cursor movement, editing (ICH/DCH/IL/DL/ECH/REP), scroll region, **left/right margins (DECLRMM/DECSLRM)**, origin mode, tabs, DEC charsets (G0–G3, SO/SI, SS2/SS3), DECALN, RIS/DECSTR |
-| Text | UTF-8, wide characters (CJK, emoji), combining marks and ZWJ, reflow on resize, box drawing and block elements drawn as geometry so lines always connect |
+| Text | UTF-8, wide characters (CJK), whole emoji sequences in one cell pair (mode 2027), combining marks, reflow on resize; box drawing, blocks, sextants, braille and Powerline separators drawn as geometry so lines always connect; Nerd Font icons built in |
 | Style | full SGR: 16/256/truecolor (`;` and `:` forms), bold, dim, italic, single/double/curly/dotted/dashed underline with colour (SGR 58), strikethrough, overline, inverse, hidden, reverse video |
 | Screens | 47 / 1047 / 1048 / 1049, bounded scrollback |
-| Keyboard | legacy xterm (modifiers, application cursor/keypad, full keypad in application mode), **kitty keyboard protocol** (every flag, per-screen stack), IME/compose |
+| Keyboard | legacy xterm (modifiers, application cursor/keypad, full keypad in application mode), **kitty keyboard protocol** (every flag, per-screen stack), modifyOtherKeys, win32-input-mode (9001, for ConPTY), IME, dead keys and compose |
 | Mouse | 9 / 1000 / 1002 / 1003 with X10, UTF-8 (1005), SGR (1006), urxvt (1015) and SGR-pixels (1016) encodings; alternate scroll (1007) |
-| Modern modes | bracketed paste (2004), **synchronized output** (2026, with a timeout), focus events (1004), light/dark theme reports (996 / 2031) |
+| Modern modes | bracketed paste (2004), **synchronized output** (2026, with a timeout), focus events (1004), light/dark theme reports (996 / 2031), in-band resize (2048) |
 | Queries | DA1/DA2/DA3, XTVERSION, DSR/CPR, DECRQM, DECRQSS, XTGETTCAP, XTWINOPS 14/16/18, XTSMGRAPHICS, colours via OSC 4/10/11/12 (answers with the terminator the question used) |
-| OSC | title (0/2) and title stack (22/23), cwd (7), hyperlinks (8), notifications (9 / 777), clipboard (52, write only), shell integration (133), resets 104/110/111/112 |
+| OSC | title (0/2) and title stack (22/23), cwd (7, 9;9), hyperlinks (8), notifications (9 / 777), progress (9;4), clipboard (52, write only), shell integration (133, and VS Code's 633), resets 104/110/111/112 |
 | Images | **kitty graphics** (RGB/RGBA/PNG, chunked transfer, `a=t/T/p/q/d`, z-index, `C=1`, anchored to the text through scrolling and reflow) and **sixel** (raster attributes, RGB and HLS colours) |
 | Cursor | block/bar/underline, blinking (DECSCUSR), hollow outline when unfocused |
 
@@ -221,7 +221,11 @@ Nothing a program writes to the screen can become a command or leak data.
   paste (`ESC[201~`) or run escape sequences.
 - **Images are in-band only.** Transfer by file, temporary file or shared memory (`t=f/t/s`)
   is refused, so a program (a remote one included) can't make the terminal read local files.
-- **Links.** Only `http(s)`, `file`, `mailto` and `ftp` are opened, and only on Ctrl+click.
+- **Links.** Only `http(s)`, `file`, `mailto` and `ftp` are opened, only when you ask, and the
+  real target is shown first: a link's text can say anything.
+- **Commands stay yours.** Any program can claim that an earlier command was something else, so
+  "Type it again" puts the text on your prompt and leaves Enter to you. Pasting several lines
+  into a program that would run them one by one asks first.
 - **Memory limits** on everything a program controls: screen size, title, stacks, hyperlinks,
   DCS/APC strings, images (64 MiB each, 256 MiB in total, oldest evicted first), sixel (about
   4K) and repeat counts. `cat /dev/urandom` does not take the terminal down.
@@ -231,41 +235,48 @@ Nothing a program writes to the screen can become a command or leak data.
   signal mask and dispositions are reset; only async-signal-safe calls run after `fork` (the
   environment and `PATH` are resolved beforehand). On close: SIGHUP, then SIGKILL after a
   grace period, and the child is reaped (no zombies).
+- **Windows.** The child gets no handle it shouldn't; programs are looked up in `PATH` and never
+  in the current directory; arguments for batch files are escaped or refused; DLLs load only
+  from the system directory, or from accela's own.
+- **Single instance.** Later launches talk to the running one over a socket (or named pipe) that
+  only your user can reach, with the peer's identity checked and every message bounded.
 
 Found a problem? Please open a private security advisory on GitHub rather than a public issue.
 
 ## Performance
 
-Measured on the real app (release build, 933×1000 window, hybrid Intel + NVIDIA laptop).
+Idle, a window costs nothing: **0 wakeups per second** summed over every thread, on Wayland and
+X11 (`scripts/idle-wakeups.sh`; with a blinking cursor, two redraws per second while focused).
 
-| Situation | Memory (RSS / anonymous) | CPU |
-|---|---|---|
-| Idle | **45 MB / 21 MB** | 0%, 0 wakeups/s (cursor not blinking) |
-| Full scrollback (10k lines) | 55 MB / 30 MB | — |
-| After 21 MB of output | 63 MB / 38 MB, stable across runs | back to ~0 |
+Output runs at the speed of the kernel. `cat` of a 50 MB colored log, 0.2.0 in a virtual machine
+without a GPU:
 
-All three rendering paths were checked on the same machine and draw identically:
+| | Throughput |
+|---|---|
+| the PTY alone, no terminal at all | 76 MB/s |
+| accela, on screen | **70 MB/s** |
 
-| Renderer | RSS (anonymous) | Idle CPU | Driver loaded |
-|---|---|---|---|
-| Integrated (Intel; the default on hybrids) | **48 MB (21)** | 0 | `libvulkan_intel` |
-| Discrete (`gpu = discrete`) | 323 MB (104) | 0.6% | NVIDIA |
-| No GPU (lavapipe, on the CPU) | 133 MB (42) | 0 | `libvulkan_lvp` |
-
-Core throughput (`cargo run --release -p accela-vt --example bench`; 200×50, 10k scrollback):
+Core only (`cargo run --release -p accela-vt --example bench`; 200×50, 10k scrollback, same
+machine):
 
 | Workload | Throughput |
 |---|---|
-| ASCII | ~460 MB/s |
-| short lines (`seq`) | ~170 MB/s |
-| coloured logs (256 colours + truecolor) | ~220 MB/s |
-| mixed Unicode (CJK, emoji, combining) | ~110 MB/s |
-| full-screen redraw (vim/htop style) | ~950 MB/s |
+| ASCII | ~290 MB/s |
+| short lines (`seq`) | ~160 MB/s |
+| coloured logs (256 colours + truecolor) | ~180 MB/s |
+| mixed Unicode (CJK, emoji, combining) | ~140 MB/s |
+| full-screen redraw (vim/htop style) | ~800 MB/s |
 
-The real ceiling is the kernel: the Linux tty layer hands over about 38 bytes per read on
-average, and output tops out near 30 MB/s with no terminal at all
-(`cargo run --release -p accela-e2e --example pty_throughput`). The app reaches **~24 MB/s,
-about 80% of that ceiling**, with `seq` or `cat`.
+Memory depends mostly on the GPU driver. Measured with 0.1.0 on a hybrid Intel + NVIDIA laptop:
+
+| Renderer | RSS (anonymous) | Idle CPU |
+|---|---|---|
+| Integrated (the default on hybrids) | **48 MB (21)** | 0 |
+| Discrete (`gpu = discrete`) | 323 MB (104) | 0.6% |
+| No GPU (lavapipe, on the CPU) | 133 MB (42) | 0 |
+
+0.2.0, with the sidebar and everything else, takes 145 MB (43) on the same software renderer;
+the difference in RSS is fonts and icons mapped from the executable, which is 23 MB.
 
 <details>
 <summary><b>What keeps it light</b></summary>
@@ -285,11 +296,13 @@ about 80% of that ceiling**, with `seq` or `cat`.
 - **Drawing.** The screen is redrawn only when there is new output. Synchronized output holds
   the frame until the update ends. The blink timer runs only while focused. Text is batched
   by style and trailing spaces aren't drawn.
-- **An idle window stays asleep.** Upstream GPUI asks the compositor for a frame callback on
-  every frame, waking the main thread about 60 times a second forever. A small patch
-  ([`third_party/gpui/ACCELA_PATCH.md`](third_party/gpui/ACCELA_PATCH.md), with the diff)
-  requests frames only when something needs drawing: at rest, **0 wakeups/s**
-  (`scripts/idle-wakeups.sh`).
+- **An idle window stays asleep.** Upstream GPUI wakes up at the display's refresh rate for as
+  long as a window exists. The vendored copy
+  ([`ACCELA_PATCH.md`](third_party/gpui/ACCELA_PATCH.md)) asks for frames only when something
+  needs drawing, on Wayland, X11 and Windows.
+- **Nothing polls.** Git branches, running programs and folders are looked up shortly after
+  output or input, never on a timer. The config file and the single-instance socket are watched
+  by threads that sleep in the kernel.
 
 </details>
 
@@ -297,12 +310,15 @@ about 80% of that ceiling**, with `seq` or `cat`.
 
 ```
 crates/
-  accela-vt    emulator: VT parser, screen, protocols, keyboard, mouse, selection, images   (unicode-width only)
-  accela-pty   hardened PTY on top of libc                                                 (libc only)
-  accela       GPUI app: tabs, splits, search, rendering, events, IME, clipboard, config
+  accela-vt    emulator: parser, screen, protocols, keyboard, mouse, command blocks, images   (unicode-width only)
+  accela-pty   pseudoterminals: Unix PTYs and Windows ConPTY behind one interface             (libc / windows-sys only)
+  accela-sys   the rest of the system: shells and their integration, processes, git, file
+               watching, notifications, single instance                                       (libc / windows only)
+  accela       GPUI app: sidebar, splits, palette, settings, themes, rendering, session
   accela-e2e   harness: real programs (vim, nvim, htop, less…) running on accela-pty + accela-vt
+packaging/     menu entry, installer
 third_party/
-  gpui         vendored GPUI 0.2.2 with the idle-frame patch
+  gpui         vendored GPUI 0.2.2; what changed and why is in its ACCELA_PATCH.md
   xattr        vendored with a one-line libc fix
 ```
 
@@ -326,23 +342,27 @@ timeout, so the suite is deterministic.
 | Conformance | `accela-vt/tests/screen.rs` | VT/xterm behaviour of each sequence (cursor, editing, scrolling, wrapping, margins, charsets, screens) |
 | Terminfo contract | `accela-vt/tests/terminfo.rs` | every `xterm-256color` capability; a new unclassified capability fails the test |
 | Protocols and security | `accela-vt/tests/protocols.rs` | exact replies to queries, and refusal of what is dangerous |
+| Command blocks | `accela-vt/tests/blocks.rs` | blocks stay right through redraws, resizes, `clear`, Ctrl+C and nested shells |
 | Reflow | `accela-vt/tests/reflow.rs` | resizing loses no text, cursor position, wide or combining characters, or marks |
 | Images | `accela-vt/tests/graphics.rs` | placement, scrolling, reflow, clearing and limits |
 | Fuzz | `accela-vt/tests/fuzz.rs` | random streams (fixed seed, reproducible) plus every byte after every parser state, checking structural invariants at each step |
 | PTY | `accela-pty/tests/pty.rs` | real processes: output, status, signals, size, environment, fd leaks, signal mask, Ctrl+C, cleanup |
-| Interface (headless) | `accela/src/workspace.rs` (`gui_tests`) | the real `Workspace` with real terminals and shells, driven by keys through GPUI's normal dispatch with no window or GPU |
-| End to end | `accela-e2e/tests/apps.rs` | real programs render and respond; skipped when a program isn't installed |
+| PTY on both systems | `accela-pty/tests/contract.rs`, `windows.rs` | the same promises on Unix and ConPTY; batch-file injection, handle leaks, lost output |
+| Shells | `accela-sys/tests/shells.rs` | bash, zsh, fish, PowerShell and cmd with hostile startup files: exact marks, and nothing else changes |
+| System services | `accela-sys/tests/services.rs` | git, processes, watching, single instance against hostile and stalled clients |
+| Interface (headless) | `accela/src/gui_tests.rs` | the real `Workspace` with real terminals and shells, driven by keys through GPUI's normal dispatch with no window or GPU |
+| End to end | `accela-e2e/tests/` | real programs render and respond; skipped when a program isn't installed |
+| Real Windows | `scripts/windows-smoke.ps1`, in CI | the packaged app opens, runs what is typed, takes a second launch, idles and closes |
 
-Today: **248 tests in about 2 s** once compiled, and **93% line coverage** in the core (parser
-97%). The fuzzer has already caught 5 real bugs (orphaned wide characters in edge cases)
-before they reached anyone.
+Today: **559 tests**, in a few seconds once compiled, on Linux and on a real Windows
+machine for every push. The fuzzer keeps finding the corner cases first.
 
 ## Releases
 
 Pushing a `vX.Y.Z` tag that matches the version in `Cargo.toml` runs
-[`release.yml`](.github/workflows/release.yml): it runs the full test gate, builds x86_64 and
-aarch64 binaries with locked dependencies, and publishes them with checksums and a signed
-provenance attestation. The workflow uses only GitHub's own actions pinned by commit hash,
+[`release.yml`](.github/workflows/release.yml): it runs the full test gate, builds
+x86_64 and aarch64 binaries for Linux and Windows with locked dependencies, packages them (tar.gz,
+.deb, .zip, installer), and publishes them with checksums and a signed provenance attestation. The workflow uses only GitHub's own actions pinned by commit hash,
 needs no secrets, and grants write access only to the final publishing job.
 
 ## The name
@@ -352,4 +372,6 @@ needs no secrets, and grants write access only to the final publishing job.
 ## License
 
 [MIT](LICENSE). The vendored crates under `third_party/` keep their own licenses (Apache-2.0
-for GPUI; MIT or Apache-2.0 for xattr).
+for GPUI; MIT or Apache-2.0 for xattr), and so do the fonts (JetBrains Mono and Inter: SIL OFL;
+Symbols Nerd Font: MIT and others) and icons (Lucide: ISC; Tabler: MIT) in `crates/accela/assets`.
+Windows packages include Microsoft's ConPTY (MIT).
