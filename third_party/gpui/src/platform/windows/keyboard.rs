@@ -1,11 +1,14 @@
+use std::cell::Cell;
+
 use anyhow::Result;
 use collections::HashMap;
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::{
-        GetKeyboardLayoutNameW, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC, MapVirtualKeyW, ToUnicode,
-        VIRTUAL_KEY, VK_0, VK_1, VK_2, VK_3, VK_4, VK_5, VK_6, VK_7, VK_8, VK_9, VK_ABNT_C1,
-        VK_CONTROL, VK_MENU, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7,
-        VK_OEM_8, VK_OEM_102, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_SHIFT,
+        GetKeyboardLayout, GetKeyboardLayoutNameW, HKL, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC,
+        MapVirtualKeyW, ToUnicode, ToUnicodeEx, VIRTUAL_KEY, VK_0, VK_1, VK_2, VK_3, VK_4, VK_5,
+        VK_6, VK_7, VK_8, VK_9, VK_ABNT_C1, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_OEM_1, VK_OEM_2,
+        VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_8, VK_OEM_102, VK_OEM_COMMA,
+        VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_SHIFT,
     },
     WindowsAndMessaging::KL_NAMELENGTH,
 };
@@ -110,39 +113,48 @@ impl WindowsKeyboardLayout {
             name: "unknown".to_string(),
         }
     }
-
-    pub(crate) fn uses_altgr(&self) -> bool {
-        // Check if this is a known AltGr layout by examining the layout ID
-        // The layout ID is a hex string like "00000409" (US) or "00000407" (German)
-        // Extract the language ID (last 4 bytes)
-        let id_bytes = self.id.as_bytes();
-        if id_bytes.len() >= 4 {
-            let lang_id = &id_bytes[id_bytes.len() - 4..];
-            // List of keyboard layouts that use AltGr (non-exhaustive)
-            matches!(
-                lang_id,
-                b"0407" | // German
-                b"040C" | // French
-                b"040A" | // Spanish
-                b"0415" | // Polish
-                b"0413" | // Dutch
-                b"0816" | // Portuguese
-                b"041D" | // Swedish
-                b"0414" | // Norwegian
-                b"040B" | // Finnish
-                b"041F" | // Turkish
-                b"0419" | // Russian
-                b"0405" | // Czech
-                b"040E" | // Hungarian
-                b"0424" | // Slovenian
-                b"041B" | // Slovak
-                b"0418" // Romanian
-            )
-        } else {
-            false
-        }
-    }
 }
+
+/// accela patch: whether the active layout has an AltGr, i.e. whether Ctrl+Alt types something on
+/// it. Upstream had a list of 16 languages (without Portuguese (Brazil), Italian, Danish, US
+/// International...) and read the layout's name from the registry on every mouse move to use it.
+pub(crate) fn layout_uses_altgr() -> bool {
+    thread_local! {
+        static CACHE: Cell<Option<(HKL, bool)>> = const { Cell::new(None) };
+    }
+    let layout = unsafe { GetKeyboardLayout(0) };
+    if let Some((cached, uses_altgr)) = CACHE.get()
+        && cached == layout
+    {
+        return uses_altgr;
+    }
+    let mut state = [0; 256];
+    state[VK_CONTROL.0 as usize] = 0x80;
+    state[VK_MENU.0 as usize] = 0x80;
+    let letters_and_digits = (b'0'..=b'9').chain(b'A'..=b'Z').map(u16::from);
+    let uses_altgr = letters_and_digits
+        .chain(CANDIDATE_VKEYS.iter().map(|vkey| vkey.0))
+        .any(|vkey| {
+            let mut buffer = [0; 8];
+            let len = unsafe {
+                ToUnicodeEx(
+                    vkey as u32,
+                    0,
+                    &state,
+                    &mut buffer,
+                    KEEP_KEYBOARD_STATE,
+                    Some(layout),
+                )
+            };
+            // Negative is a dead key; Ctrl+Alt+letter may also be a control character.
+            len < 0 || (len > 0 && buffer[0] >= 0x20 && buffer[0] != 0x7f)
+        });
+    CACHE.set(Some((layout, uses_altgr)));
+    uses_altgr
+}
+
+/// `ToUnicode` flag: don't consume or replace a pending dead key (Windows 10 1607).
+const KEEP_KEYBOARD_STATE: u32 = 1 << 2;
 
 impl WindowsKeyboardMapper {
     pub(crate) fn new() -> Self {
@@ -237,38 +249,66 @@ fn need_to_convert_to_shifted_key(vkey: VIRTUAL_KEY) -> bool {
 }
 
 fn get_shifted_key(vkey: VIRTUAL_KEY, scan_code: u32) -> Option<String> {
-    generate_key_char(vkey, scan_code, false, true, false)
+    let modifiers = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    match generate_key_char(vkey, scan_code, modifiers, false) {
+        KeyChar::Text(text) | KeyChar::Dead(text) => Some(text),
+        KeyChar::None => None,
+    }
+}
+
+/// accela patch: what a key types. Upstream didn't tell a dead key from a character, so an
+/// application inserting `key_char` typed the bare accent.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyChar {
+    None,
+    Text(String),
+    Dead(String),
 }
 
 pub(crate) fn generate_key_char(
     vkey: VIRTUAL_KEY,
     scan_code: u32,
-    control: bool,
-    shift: bool,
-    alt: bool,
-) -> Option<String> {
+    modifiers: Modifiers,
+    capslock: bool,
+) -> KeyChar {
     let mut state = [0; 256];
-    if control {
+    if modifiers.control {
         state[VK_CONTROL.0 as usize] = 0x80;
     }
-    if shift {
+    if modifiers.shift {
         state[VK_SHIFT.0 as usize] = 0x80;
     }
-    if alt {
+    if modifiers.alt {
         state[VK_MENU.0 as usize] = 0x80;
+    }
+    if capslock {
+        state[VK_CAPITAL.0 as usize] = 0x01;
     }
 
     let mut buffer = [0; 8];
-    let len = unsafe { ToUnicode(vkey.0 as u32, scan_code, Some(&state), &mut buffer, 1 << 2) };
-
-    match len {
-        len if len > 0 => String::from_utf16(&buffer[..len as usize])
-            .ok()
-            .filter(|candidate| {
-                !candidate.is_empty() && !candidate.chars().next().unwrap().is_control()
-            }),
-        len if len < 0 => String::from_utf16(&buffer[..(-len as usize)]).ok(),
-        _ => None,
+    let len = unsafe {
+        ToUnicode(
+            vkey.0 as u32,
+            scan_code,
+            Some(&state),
+            &mut buffer,
+            KEEP_KEYBOARD_STATE,
+        )
+    };
+    let Some(text) = buffer
+        .get(..len.unsigned_abs() as usize)
+        .and_then(|text| String::from_utf16(text).ok())
+        .filter(|text| text.chars().next().is_some_and(|c| !c.is_control()))
+    else {
+        return KeyChar::None;
+    };
+    if len < 0 {
+        KeyChar::Dead(text)
+    } else {
+        KeyChar::Text(text)
     }
 }
 

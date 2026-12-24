@@ -66,6 +66,60 @@ impl<T: Copy + PartialEq> Node<T> {
         }
     }
 
+    /// The same tree with other leaves.
+    pub fn map<U>(&self, f: &mut impl FnMut(T) -> U) -> Node<U> {
+        match self {
+            Node::Leaf(t) => Node::Leaf(f(*t)),
+            Node::Split { axis, ratio, a, b } => {
+                Node::Split { axis: *axis, ratio: *ratio, a: Box::new(a.map(f)), b: Box::new(b.map(f)) }
+            }
+        }
+    }
+
+    /// Put another tree next to `target`, on the side `dir` points to.
+    pub fn graft(&mut self, target: T, tree: Node<T>, dir: Dir) -> bool {
+        if !self.contains(target) {
+            return false;
+        }
+        match self {
+            Node::Leaf(_) => {
+                let axis = if matches!(dir, Dir::Left | Dir::Right) { Axis::Row } else { Axis::Column };
+                let (here, there) = (Box::new(Node::Leaf(target)), Box::new(tree));
+                let (a, b) = if matches!(dir, Dir::Left | Dir::Up) { (there, here) } else { (here, there) };
+                *self = Node::Split { axis, ratio: 0.5, a, b };
+                true
+            }
+            Node::Split { a, b, .. } => {
+                if a.contains(target) {
+                    a.graft(target, tree, dir)
+                } else {
+                    b.graft(target, tree, dir)
+                }
+            }
+        }
+    }
+
+    /// How many panes sit side by side along `axis`.
+    fn span(&self, axis: Axis) -> usize {
+        match self {
+            Node::Leaf(_) => 1,
+            Node::Split { axis: ax, a, b, .. } => {
+                let (a, b) = (a.span(axis), b.span(axis));
+                if *ax == axis { a + b } else { a.max(b) }
+            }
+        }
+    }
+
+    /// Give every pane its fair share of the space.
+    pub fn equalize(&mut self) {
+        if let Node::Split { axis, ratio, a, b } = self {
+            let (x, y) = (a.span(*axis), b.span(*axis));
+            *ratio = (x as f32 / (x + y) as f32).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+            a.equalize();
+            b.equalize();
+        }
+    }
+
     pub fn contains(&self, t: T) -> bool {
         match self {
             Node::Leaf(x) => *x == t,
@@ -221,6 +275,39 @@ mod tests {
         let t = tree();
         assert_eq!(t.leaves(), [1, 2, 3]);
         assert!(!tree().split(9, 4, Axis::Row));
+    }
+
+    #[test]
+    fn grafting_another_tab() {
+        let mut t = tree();
+        let mut other = Node::Leaf(7);
+        other.split(7, 8, Axis::Row);
+        assert!(t.graft(3, other, Dir::Left));
+        assert_eq!(t.leaves(), [1, 2, 7, 8, 3]);
+        assert!(t.graft(1, Node::Leaf(9), Dir::Down));
+        assert_eq!(t.leaves(), [1, 9, 2, 7, 8, 3]);
+        assert_eq!(t.neighbor(1, Dir::Down), Some(9));
+        assert!(!t.graft(42, Node::Leaf(5), Dir::Up));
+    }
+
+    #[test]
+    fn equalizing_counts_panes_not_splits() {
+        // 1 | 2 | 3 built by splitting twice is 50/25/25 until equalized.
+        let mut t = Node::Leaf(1);
+        t.split(1, 2, Axis::Row);
+        t.split(2, 3, Axis::Row);
+        t.split(3, 4, Axis::Column);
+        t.equalize();
+        for (_, r) in t.layout(Rect::UNIT).iter().take(3) {
+            assert!((r.w - 1.0 / 3.0).abs() < 1e-5, "{r:?}");
+        }
+        assert_eq!(t.layout(Rect::UNIT)[3].1.h, 0.5);
+    }
+
+    #[test]
+    fn mapping_keeps_the_shape() {
+        let t = tree().map(&mut |n| n.to_string());
+        assert!(matches!(&t, Node::Split { axis: Axis::Row, a, .. } if **a == Node::Leaf("1".to_string())));
     }
 
     #[test]

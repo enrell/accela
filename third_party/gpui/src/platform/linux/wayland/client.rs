@@ -280,6 +280,10 @@ impl WaylandClientStatePtr {
             .expect("The pointer should always be valid when dispatching in wayland")
     }
 
+    pub(crate) fn window(&self, surface_id: &ObjectId) -> Option<WaylandWindowStatePtr> {
+        self.0.upgrade()?.borrow().windows.get(surface_id).cloned()
+    }
+
     pub fn get_serial(&self, kind: SerialKind) -> u32 {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
     }
@@ -705,6 +709,7 @@ impl LinuxClient for WaylandClient {
             params,
             state.common.appearance,
             parent,
+            state.loop_handle.clone(),
         )?;
         state.windows.insert(surface_id, window.0.clone());
 
@@ -968,7 +973,7 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
         drop(state);
 
         if let wl_callback::Event::Done { .. } = event {
-            window.frame();
+            window.frame_callback_done();
         }
     }
 }
@@ -1307,11 +1312,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             Keystroke::from_xkb(keymap_state, state.modifiers, keycode);
-                        if let Some(mut compose) = state.compose_state.take() {
+                        if keystroke.can_compose()
+                            && let Some(mut compose) = state.compose_state.take()
+                        {
                             compose.feed(keysym);
                             match compose.status() {
                                 xkb::Status::Composing => {
-                                    keystroke.key_char = None;
+                                    keystroke.set_composing(keysym);
                                     state.pre_edit_text =
                                         compose.utf8().or(Keystroke::underlying_dead_key(keysym));
                                     let pre_edit =
@@ -1337,6 +1344,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         focused_window.handle_ime(ImeInput::InsertText(pre_edit));
                                     }
                                     if let Some(current_key) = new_pre_edit {
+                                        keystroke.set_composing(keysym);
                                         focused_window
                                             .handle_ime(ImeInput::SetMarkedText(current_key));
                                     }

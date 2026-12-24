@@ -1,5 +1,7 @@
 //! Real applications must render and respond correctly. Each test skips when the
 //! program isn't installed and waits on screen state, so the suite stays fast.
+//! The Windows ones are in `windows.rs`.
+#![cfg(unix)]
 
 use accela_e2e::{Session, require};
 use accela_vt::input::{Key, Mods};

@@ -12,9 +12,12 @@ use windows::Win32::{
             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
+        DirectComposition::{DCompositionCreateDevice, IDCompositionDevice},
         Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+            DXGI_GPU_PREFERENCE_UNSPECIFIED, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
         },
     },
 };
@@ -119,27 +122,76 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
     unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
 }
 
-#[inline]
+/// accela patch: `ACCELA_GPU` = `integrated` (the default) | `discrete` | `any`. Drawing text
+/// doesn't need the big GPU of a hybrid laptop, and waking it costs watts and a second at startup.
+fn gpu_preference(value: Option<&str>) -> DXGI_GPU_PREFERENCE {
+    match value {
+        Some("discrete") => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+        Some("any") => DXGI_GPU_PREFERENCE_UNSPECIFIED,
+        Some("integrated") | None => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        Some(other) => {
+            log::warn!("ACCELA_GPU={other}: expected integrated, discrete or any");
+            DXGI_GPU_PREFERENCE_MINIMUM_POWER
+        }
+    }
+}
+
+/// The first adapter that works in order of preference; software rendering only as a last resort.
 fn get_adapter(dxgi_factory: &IDXGIFactory6, debug_layer_available: bool) -> Result<IDXGIAdapter1> {
-    for adapter_index in 0.. {
-        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            let gpu_name = String::from_utf16_lossy(&desc.Description)
-                .trim_matches(char::from(0))
-                .to_string();
-            log::info!("Using GPU: {}", gpu_name);
+    let preference = gpu_preference(std::env::var("ACCELA_GPU").ok().as_deref());
+    let adapters = (0..)
+        .map_while(|index| unsafe {
+            dxgi_factory
+                .EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, preference)
+                .ok()
+        })
+        .chain((0..).map_while(|index| unsafe { dxgi_factory.EnumAdapters1(index).ok() }));
+
+    let mut software = None;
+    for adapter in adapters {
+        let desc = unsafe { adapter.GetDesc1() }.unwrap_or_default();
+        let gpu_name = adapter_name(&desc);
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            software.get_or_insert(adapter);
+            continue;
         }
         // Check to see whether the adapter supports Direct3D 11, but don't
         // create the actual device yet.
-        if get_device(&adapter, None, None, debug_layer_available)
-            .log_err()
-            .is_some()
-        {
-            return Ok(adapter);
+        match get_device(&adapter, None, None, debug_layer_available) {
+            Ok(_) => {
+                log::info!("Using GPU: {gpu_name}");
+                return Ok(adapter);
+            }
+            Err(error) => log::warn!("Skipping GPU {gpu_name}: {error:#}"),
         }
     }
 
-    unreachable!()
+    log::warn!("No usable GPU, falling back to software rendering");
+    let warp = match software {
+        Some(adapter) => adapter,
+        None => unsafe { dxgi_factory.EnumWarpAdapter() }.context("No DXGI adapter at all")?,
+    };
+    get_device(&warp, None, None, debug_layer_available).context("Software rendering")?;
+    Ok(warp)
+}
+
+/// accela patch: whatever follows the terminator isn't part of the name (nor always zeros).
+pub(crate) fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let name = desc.Description.split(|&c| c == 0).next();
+    String::from_utf16_lossy(name.unwrap_or_default())
+        .trim()
+        .to_string()
+}
+
+/// accela patch: Wine has the entry point but no implementation behind it.
+pub(crate) fn direct_composition_available(devices: &DirectXDevices) -> bool {
+    let device = devices.device.cast::<IDXGIDevice>().and_then(|device| {
+        unsafe { DCompositionCreateDevice::<_, IDCompositionDevice>(&device) }.map(|_| ())
+    });
+    if let Err(error) = &device {
+        log::warn!("DirectComposition is not available ({error}); windows will be opaque");
+    }
+    device.is_ok()
 }
 
 #[inline]
@@ -193,5 +245,28 @@ fn get_device(
         Err(anyhow::anyhow!(
             "Required feature StructuredBuffer is not supported by GPU/driver"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_preference_defaults_to_the_low_power_adapter() {
+        assert_eq!(gpu_preference(None), DXGI_GPU_PREFERENCE_MINIMUM_POWER);
+        assert_eq!(
+            gpu_preference(Some("integrated")),
+            DXGI_GPU_PREFERENCE_MINIMUM_POWER
+        );
+        assert_eq!(
+            gpu_preference(Some("discrete")),
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+        );
+        assert_eq!(gpu_preference(Some("any")), DXGI_GPU_PREFERENCE_UNSPECIFIED);
+        assert_eq!(
+            gpu_preference(Some("nonsense")),
+            DXGI_GPU_PREFERENCE_MINIMUM_POWER
+        );
     }
 }

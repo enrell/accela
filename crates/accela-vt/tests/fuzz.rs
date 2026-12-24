@@ -5,7 +5,7 @@
 use accela_vt::input::{InputModes, Key, KeyAction, KeyEvent, Mods, encode_key, encode_paste};
 use accela_vt::mouse::{MouseAction, MouseButton, MouseEvent, encode_mouse};
 use accela_vt::selection::{Point, Selection, SelectionKind};
-use accela_vt::{Term, flags};
+use accela_vt::{CommandState, MarkKind, Term, flags, hints};
 
 struct Rng(u64);
 
@@ -27,12 +27,71 @@ impl Rng {
 
 const FINALS: &[u8] = b"ABCDEFGHIJKLMPSTXZ@`abcdefghlmnqrstu";
 const PRIVATE: &[&[u8]] = &[b"", b"?", b">", b"<", b"=", b"?$", b"$", b" ", b"!"];
-const MODES: &[u16] =
-    &[1, 4, 5, 6, 7, 12, 20, 25, 47, 66, 69, 1000, 1002, 1003, 1004, 1006, 1047, 1048, 1049, 2004, 2026];
-const TEXT: &[&str] = &["a", "Z", " ", "é", "日", "本", "🦀", "\u{301}", "\u{200d}", "ab", "─", "\u{fe0f}", "\u{ffff}"];
+const MODES: &[u16] = &[
+    1, 4, 5, 6, 7, 12, 20, 25, 47, 66, 69, 1000, 1002, 1003, 1004, 1006, 1047, 1048, 1049, 2004, 2026, 2027, 2048, 9001,
+];
+const TEXT: &[&str] = &[
+    "a",
+    "Z",
+    " ",
+    "é",
+    "日",
+    "本",
+    "🦀",
+    "\u{301}",
+    "\u{200d}",
+    "ab",
+    "─",
+    "\u{fe0f}",
+    "\u{ffff}",
+    "❤",
+    "👩",
+    "🇧",
+    "🏽",
+    "\u{85}",
+    "http://x.y/",
+    "/a/b:1",
+    "C:\\x",
+    "a1b2c3d ",
+    "1.2.3.4",
+    "\"",
+];
+/// Shell integration, whole and in pieces, in an order no shell would use.
+const SHELL: &[&str] = &[
+    "\x1b]133;A\x07",
+    "\x1b]133;A\x07$ \x1b]133;B\x07",
+    "\x1b]133;A\x07~\r\n$ \x1b]133;B\x07",
+    "\x1b]133;A;k=s\x07",
+    "\x1b]133;B\x07",
+    "\x1b]133;C\x07",
+    "ls\r\n\x1b]133;C\x07",
+    "\x1b]133;C;cmdline_url=a%20b\x07",
+    "\x1b]133;C;cmdline=a\\ b;c\x07",
+    "\x1b]133;D\x07",
+    "\x1b]133;D;1\x07",
+    "out\r\n\x1b]133;D;0\x07",
+    "\x1b]133;D\x07\x1b]133;A\x07>\x1b]133;B\x07",
+    "\x1b]633;A\x07",
+    "\x1b]633;B\x07",
+    "\x1b]633;E;x\\x3b\\\\;n\x07\x1b]633;C\x07",
+    "\x1b]633;D\x07",
+    "\x1b]633;P;Cwd=/x\x07",
+    "\x1b]9;4;1;50\x07",
+    "\x1b]9;4;3\x07",
+    "\x1b]9;4;4\x07",
+    "\x1b]9;9;\"C:\\x\"\x07",
+    "\x1b[H\x1b[2J",
+    "\x1b[J",
+    "\x1b[1J",
+    "\x1b[3J",
+    "\x1bM",
+    "\x1bc",
+    "\x1b[?1049h",
+    "\x1b[?1049l",
+];
 
 fn gen_chunk(r: &mut Rng, out: &mut Vec<u8>) {
-    match r.below(16) {
+    match r.below(19) {
         0..=4 => {
             for _ in 0..r.below(40) {
                 out.extend_from_slice(r.pick(TEXT).as_bytes());
@@ -120,7 +179,73 @@ fn gen_chunk(r: &mut Rng, out: &mut Vec<u8>) {
                 out.extend_from_slice(format!("\x1b[?69h\x1b[{l};{}s", l + w).as_bytes());
             }
         }
+        15..=17 => {
+            for _ in 0..1 + r.below(4) {
+                out.extend_from_slice(r.pick(SHELL).as_bytes());
+            }
+        }
         _ => out.extend_from_slice(b"\r\n"),
+    }
+}
+
+/// Blocks are in order, inside the terminal, and agree with the marks in the rows.
+fn check_blocks(t: &Term, ctx: &str) {
+    let (first, end) = t.line_id_range();
+    // Rows of the primary screen can't be reached while the alternate one is shown.
+    let reachable = if t.modes().alt_screen { end - t.rows() as u64 } else { end };
+    let n = t.commands().len();
+    assert!(n <= 2048);
+    let (mut last_id, mut last_line) = (0, 0);
+    for (i, b) in t.commands().enumerate() {
+        let ctx = || format!("{ctx}: {b:#?}\nlines {first}..{end}");
+        assert!(b.id > last_id, "order of ids, {}", ctx());
+        assert!(b.state == CommandState::Finished || i + 1 == n, "open block in the middle, {}", ctx());
+        assert_eq!(b.end.is_some(), b.state == CommandState::Finished, "end, {}", ctx());
+        let mut line = last_line;
+        let marks = [
+            (MarkKind::PromptStart, Some(b.prompt)),
+            (MarkKind::InputStart, b.input.map(|p| p.0)),
+            (MarkKind::OutputStart, b.output),
+            (MarkKind::OutputEnd, b.end),
+        ];
+        for (kind, at) in marks {
+            let Some(at) = at else { continue };
+            assert!(at >= line && at < end, "{kind:?} out of place, {}", ctx());
+            line = at;
+            if (first..reachable).contains(&at) {
+                let marked = t.line(at).unwrap().marks().iter().any(|m| m.kind == kind && m.block == b.id);
+                let erased_prompt = kind == MarkKind::PromptStart && b.input.map(|p| p.0).or(b.output) == Some(at);
+                assert!(marked || erased_prompt, "{kind:?} without its mark, {}", ctx());
+            }
+        }
+        assert!(b.end.is_none_or(|e| e >= first), "should be gone, {}", ctx());
+        if let Some(r) = t.output_range(b) {
+            assert!(r.start <= r.end && r.start.line >= first && r.end.line < end && r.end.col < t.cols(), "{}", ctx());
+        }
+        if (first..reachable).contains(&b.prompt) {
+            assert!(t.command_at_line(b.prompt).is_some(), "{}", ctx());
+        }
+        (last_id, last_line) = (b.id, line);
+    }
+    assert!(t.at_prompt() as u8 + t.running_command().is_some() as u8 <= 1);
+    if let Some(b) = t.last_command() {
+        assert_eq!(t.command(b.id), Some(b), "{ctx}");
+        assert!(t.commands().all(|c| c.state != CommandState::Finished || c.id <= b.id), "{ctx}");
+    }
+}
+
+fn check_hints(t: &Term, ctx: &str) {
+    let hints = hints::find(t);
+    let (top, bottom) = (t.visible_line_id(0), t.visible_line_id(t.rows() - 1));
+    let mut last = None;
+    for h in &hints {
+        let r = h.range;
+        assert!(r.start <= r.end && r.start.col < t.cols() && r.end.col < t.cols(), "{ctx}: {h:?}");
+        assert!(r.end.line >= top && r.start.line <= bottom, "{ctx}: {h:?} not in view");
+        assert!(last.is_none_or(|l| l < r.start), "{ctx}: {h:?} overlaps");
+        assert!(!h.text.is_empty() && h.text.trim() == h.text, "{ctx}: {h:?}");
+        assert_eq!(h.text, r.text(t), "{ctx}");
+        last = Some(r.end);
     }
 }
 
@@ -159,6 +284,7 @@ fn check_invariants(t: &Term, ctx: &str) {
     for i in 0..rows {
         let _ = t.visible_row(i);
     }
+    check_blocks(t, ctx);
 }
 
 fn run_case(seed: u64, steps: usize) {
@@ -189,7 +315,8 @@ fn run_case(seed: u64, steps: usize) {
         let _ = t.take_events();
         check_invariants(&t, &format!("seed {seed} step {step} after feeding {:?}", String::from_utf8_lossy(&buf)));
 
-        let op = r.below(20);
+        t.set_now_ms(step as u64);
+        let op = r.below(24);
         match op {
             0 => t.resize(1 + r.below(120) as usize, 1 + r.below(50) as usize),
             1 => t.scroll_display(r.below(50) as isize - 25),
@@ -224,6 +351,10 @@ fn run_case(seed: u64, steps: usize) {
                 };
                 let _ = encode_mouse(&ev, t.modes());
             }
+            4 => t.clear_history(),
+            5 => t.clear_screen_and_history(r.below(3) > 0),
+            6 => t.notify_enter(),
+            7 => check_hints(&t, &format!("seed {seed} step {step}")),
             _ => {}
         }
         check_invariants(&t, &format!("seed {seed} step {step} after op {op}"));
@@ -251,6 +382,7 @@ fn every_single_byte_after_every_prefix_state() {
         b"\x1b]0;",
         b"\x1bP",
         b"\x1bP$q",
+        b"\x1b]133;A\x07\x1b]133;",
         b"\x1b_",
         b"\x1b(",
         b"\xe6",

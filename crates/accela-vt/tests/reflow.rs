@@ -113,8 +113,27 @@ fn prompt_marks_survive_reflow() {
     let mut t = term(10, 3);
     t.feed(b"\x1b]133;A\x07$ long command line\r\n");
     t.resize(5, 6);
-    let marked = t.screen().iter().filter(|r| r.mark == accela_vt::Mark::PromptStart).count();
+    let marked = t.screen().iter().filter(|r| r.is_prompt_start()).count();
     assert_eq!(marked, 1);
+}
+
+#[test]
+fn spaces_at_a_soft_wrap_survive_reflow_from_the_scrollback() {
+    let mut t = term(6, 2);
+    t.feed(b"hello world\r\n1\r\n2\r\n3");
+    assert_eq!(t.scrollback().len(), 3);
+    t.resize(20, 5);
+    assert_eq!(t.screen_text()[0], "hello world");
+}
+
+#[test]
+fn line_ids_hold_without_scrollback() {
+    let mut t = Term::with_scrollback(10, 3, 0);
+    t.feed(b"a\r\nb\r\nc");
+    let b = t.visible_line_id(1);
+    t.feed(b"\r\nd");
+    assert_eq!(t.visible_line_id(0), b);
+    assert!(t.line(b - 1).is_none());
 }
 
 #[test]

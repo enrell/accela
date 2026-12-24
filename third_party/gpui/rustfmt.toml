@@ -1,0 +1,4 @@
+# Vendored code keeps upstream's formatting (the workspace uses a different width), so the
+# diff against the published crate stays small.
+edition = "2024"
+style_edition = "2024"

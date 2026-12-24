@@ -250,6 +250,11 @@ optional = true
 version = "0.3.0"
 optional = true
 
+# accela patch: not used here. The idle threads of 1.7.0 (used by smol) never exit and wake up
+# twice per second for as long as the app runs.
+[dependencies.blocking]
+version = "=1.6.2"
+
 [dependencies.bytemuck]
 version = "1"
 optional = true
@@ -390,6 +395,9 @@ version = "=0.9.0"
 
 [dependencies.thiserror]
 version = "2.0.12"
+
+[dependencies.unicode-segmentation]
+version = "1.10"
 
 [dependencies.usvg]
 version = "0.45.0"

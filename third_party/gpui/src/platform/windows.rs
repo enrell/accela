@@ -9,6 +9,7 @@ mod display;
 mod events;
 mod keyboard;
 mod platform;
+mod portable_shaders;
 mod system_settings;
 mod util;
 mod vsync;

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <!-- icon.svg redrawn on a 16 px grid: full-bleed tile, 2 px cursor on whole pixels, a bowl that
+       stays closed at the right, and none of the detail that would only blur. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f626d"/>
+      <stop offset="1" stop-color="#10252c"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tile)" d="M0 6C0 1.2 1.2 0 6 0H10C14.8 0 16 1.2 16 6V10C16 14.8 14.8 16 10 16H6C1.2 16 0 14.8 0 10Z"/>
+  <path fill="#f4faf9" fill-rule="evenodd" d="M2 8a5 5 0 1 1 10 0a5 5 0 1 1-10 0zM5 8a3.3 3.3 0 1 0 6.6 0a3.3 3.3 0 1 0-6.6 0z"/>
+  <rect x="12" y="3" width="2" height="10" rx=".3" fill="#ffb14f"/>
+</svg>

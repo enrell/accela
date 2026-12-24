@@ -1,7 +1,9 @@
-//! Keyboard → bytes. Implements legacy xterm encoding and the kitty keyboard protocol
-//! (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>), plus safe paste encoding.
+//! Keyboard → bytes. Implements legacy xterm encoding, the kitty keyboard protocol
+//! (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>) and Windows' win32-input-mode,
+//! plus safe paste encoding.
 
 use crate::term::Term;
+use crate::win32_input;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -134,6 +136,10 @@ pub struct InputModes {
     pub app_keypad: bool,
     pub newline: bool,
     pub kitty_flags: u8,
+    /// xterm's modifyOtherKeys level; the kitty protocol wins over it.
+    pub modify_other_keys: u8,
+    /// Takes precedence over everything else.
+    pub win32_input: bool,
 }
 
 impl InputModes {
@@ -144,7 +150,14 @@ impl InputModes {
             app_keypad: m.app_keypad,
             newline: m.newline,
             kitty_flags: t.kitty_keyboard_flags(),
+            modify_other_keys: m.modify_other_keys,
+            win32_input: m.win32_input,
         }
+    }
+
+    /// Whether the program wants to know when keys are released.
+    pub fn wants_release(&self) -> bool {
+        self.win32_input || self.kitty_flags & kitty::REPORT_EVENTS != 0
     }
 }
 
@@ -187,13 +200,43 @@ fn functional(key: Key) -> Option<Functional> {
 }
 
 pub fn encode_key(ev: &KeyEvent, modes: &InputModes) -> Option<Vec<u8>> {
-    if modes.kitty_flags != 0 {
+    if modes.win32_input {
+        win32_input::encode(ev)
+    } else if modes.kitty_flags != 0 {
         encode_kitty(ev, modes.kitty_flags)
     } else if ev.action == KeyAction::Release {
         None
     } else {
-        encode_legacy(ev, modes)
+        encode_modified(ev, modes.modify_other_keys).or_else(|| encode_legacy(ev, modes))
     }
+}
+
+/// modifyOtherKeys: `CSI 27 ; mods ; code ~` for modified keys that have no sequence of
+/// their own. Level 1 leaves alone the combinations with a well-known meaning (Ctrl+C,
+/// Alt+B); level 2 reports them too.
+fn encode_modified(ev: &KeyEvent, level: u8) -> Option<Vec<u8>> {
+    let m = ev.mods;
+    if level == 0 || !m.any() || m.super_ {
+        return None;
+    }
+    let code = match ev.key {
+        // Shift alone is part of the text.
+        Key::Char(_) if !m.ctrl && !m.alt => return None,
+        Key::Char(c) if level == 1 && (!m.ctrl || ctrl_byte(c).is_some()) => return None,
+        Key::Char(c) if m.shift => {
+            ev.text.and_then(|t| t.chars().next()).or(c.to_uppercase().next()).unwrap_or(c) as u32
+        }
+        Key::Char(c) => c as u32,
+        Key::Enter => 13,
+        Key::Tab | Key::Backspace | Key::Escape if level == 1 => return None,
+        // Back tab has had its own sequence forever.
+        Key::Tab if m.shift && !m.ctrl && !m.alt => return None,
+        Key::Tab => 9,
+        Key::Backspace => 127,
+        Key::Escape => 27,
+        _ => return None,
+    };
+    Some(format!("\x1b[27;{};{code}~", m.param()).into_bytes())
 }
 
 fn with_alt(alt: bool, mut bytes: Vec<u8>) -> Vec<u8> {
@@ -401,6 +444,17 @@ fn encode_kitty(ev: &KeyEvent, flags: u8) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
+/// Encode text that doesn't come from a key, like what an input method commits.
+///
+/// It is plain UTF-8 in every mode. Kitty sends committed text raw, and under
+/// win32-input-mode ConPTY reads characters outside of a sequence as text and makes the key
+/// events itself, with the right virtual keys for its own layout (conhost's
+/// `InteractDispatch::WriteString`). Windows Terminal relies on that for its pastes, so
+/// [`encode_paste`] needs nothing special either.
+pub fn encode_text(text: &str, _modes: &InputModes) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
 /// Encode pasted text. Control characters are stripped (except tab and newlines, which
 /// become CR) so a paste can never smuggle escape sequences — in particular it cannot
 /// terminate bracketed paste early with `ESC [ 201 ~`.
@@ -493,6 +547,35 @@ mod tests {
     fn legacy_ignores_release() {
         let ev = KeyEvent { action: KeyAction::Release, ..press(Key::Char('a'), Mods::NONE, Some("a")) };
         assert!(encode_key(&ev, &InputModes::default()).is_none());
+    }
+
+    #[test]
+    fn modify_other_keys() {
+        let enc = |level, key, mods, text| {
+            let m = InputModes { modify_other_keys: level, ..Default::default() };
+            String::from_utf8(encode_key(&press(key, mods, text), &m).unwrap()).unwrap()
+        };
+        const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true, ..Mods::NONE };
+        // Shift+Enter is the reason to be of this mode.
+        assert_eq!(enc(1, Key::Enter, SHIFT, None), "\x1b[27;2;13~");
+        assert_eq!(enc(2, Key::Enter, CTRL, None), "\x1b[27;5;13~");
+        assert_eq!(enc(1, Key::Char(','), CTRL, None), "\x1b[27;5;44~");
+        // Level 1 keeps what everybody knows.
+        assert_eq!(enc(1, Key::Char('c'), CTRL, None), "\x03");
+        assert_eq!(enc(1, Key::Char('b'), ALT, Some("b")), "\x1bb");
+        assert_eq!(enc(1, Key::Backspace, ALT, None), "\x1b\x7f");
+        assert_eq!(enc(2, Key::Char('c'), CTRL, None), "\x1b[27;5;99~");
+        assert_eq!(enc(2, Key::Char('i'), CTRL_SHIFT, None), "\x1b[27;6;73~");
+        assert_eq!(enc(2, Key::Char('b'), ALT, Some("b")), "\x1b[27;3;98~");
+        assert_eq!(enc(2, Key::Tab, CTRL, None), "\x1b[27;5;9~");
+        // Text, keys without modifiers and keys with a sequence of their own don't change.
+        assert_eq!(enc(2, Key::Char('a'), SHIFT, Some("A")), "A");
+        assert_eq!(enc(2, Key::Enter, Mods::NONE, None), "\r");
+        assert_eq!(enc(2, Key::Tab, SHIFT, None), "\x1b[Z");
+        assert_eq!(enc(2, Key::Up, CTRL, None), "\x1b[1;5A");
+        assert_eq!(enc(2, Key::Escape, Mods::NONE, None), "\x1b");
+        let both = InputModes { modify_other_keys: 2, kitty_flags: 1, ..Default::default() };
+        assert_eq!(encode_key(&press(Key::Enter, SHIFT, None), &both).unwrap(), b"\x1b[13;2u");
     }
 
     #[test]

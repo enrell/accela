@@ -457,6 +457,8 @@ pub(crate) struct RequestFrameOptions {
     pub(crate) force_render: bool,
 }
 
+pub(crate) type HitTestWindowControl = Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>;
+
 pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
@@ -500,7 +502,9 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
     fn on_moved(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    /// accela patch: asks about a position instead of the last one the window got a mouse event
+    /// for. The system tests the new position before it sends the event.
+    fn on_hit_test_window_control(&self, callback: HitTestWindowControl);
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene);

@@ -1,5 +1,37 @@
-//! Box-drawing and block characters drawn as rectangles, so lines connect
-//! pixel-perfectly regardless of font metrics or line height (like kitty/ghostty).
+//! Characters drawn as geometry instead of with a font, so that lines connect pixel by
+//! pixel whatever the font's metrics or the line height (like kitty and Ghostty): box
+//! drawing, blocks, sextants, braille and the Powerline separators.
+
+/// Something to paint, in pixels from the cell's top left corner. Everything is clipped to
+/// the cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    Rect(Rect),
+    /// A filled circle.
+    Disc {
+        x: f32,
+        y: f32,
+        r: f32,
+    },
+    /// A circle's outline, `t` thick.
+    Ring {
+        x: f32,
+        y: f32,
+        r: f32,
+        t: f32,
+    },
+    /// A rounded corner joining an arm to the right (or left) with one down (or up).
+    Corner {
+        right: bool,
+        down: bool,
+        t: f32,
+    },
+    Polygon(Vec<(f32, f32)>),
+    Line {
+        points: Vec<(f32, f32)>,
+        t: f32,
+    },
+}
 
 /// A rectangle relative to the cell origin, with coverage `alpha`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,16 +182,112 @@ fn arms(c: char) -> Option<[u8; 4]> {
     BOX_ARMS.binary_search_by_key(&cp, |(k, _)| *k).ok().map(|i| BOX_ARMS[i].1)
 }
 
-/// Whether `c` is drawn by [`rects`] instead of the font.
+/// Whether `c` is drawn by [`shapes`] instead of the font.
 pub fn is_builtin(c: char) -> bool {
-    matches!(c as u32, 0x2580..=0x259F) || arms(c).is_some()
+    matches!(c as u32, 0x2500..=0x259F | 0x2800..=0x28FF | 0xE0B0..=0xE0BF | 0x1FB00..=0x1FB3B)
 }
 
-/// Rectangles for `c` in a `cw`×`ch` cell, or `None` if the font should draw it.
-pub fn rects(c: char, cw: f32, ch: f32) -> Option<Vec<Rect>> {
+/// Thickness of a light line.
+fn light(cw: f32, ch: f32) -> f32 {
+    (cw.min(ch) / 9.0).round().max(1.0)
+}
+
+/// What to paint for `c` in a `cw`×`ch` cell; empty if the font should draw it.
+pub fn shapes(c: char, cw: f32, ch: f32) -> Vec<Shape> {
+    let t = light(cw, ch);
+    let line = |points: &[(f32, f32)]| vec![Shape::Line { points: points.to_vec(), t }];
+    let polygon = |points: &[(f32, f32)]| vec![Shape::Polygon(points.to_vec())];
+    match c as u32 {
+        0x256D => vec![Shape::Corner { right: true, down: true, t }],
+        0x256E => vec![Shape::Corner { right: false, down: true, t }],
+        0x256F => vec![Shape::Corner { right: false, down: false, t }],
+        0x2570 => vec![Shape::Corner { right: true, down: false, t }],
+        0x2571 => line(&[(0.0, ch), (cw, 0.0)]),
+        0x2572 => line(&[(0.0, 0.0), (cw, ch)]),
+        0x2573 => [line(&[(0.0, ch), (cw, 0.0)]), line(&[(0.0, 0.0), (cw, ch)])].concat(),
+        cp @ 0x2800..=0x28FF => braille(cp - 0x2800, cw, ch),
+        cp @ 0x1FB00..=0x1FB3B => {
+            // The code points skip the two patterns that already existed as half blocks.
+            let n = cp - 0x1FB00;
+            sextant(n + 1 + (n >= 20) as u32 + (n >= 40) as u32, cw, ch)
+        }
+        // Powerline: solid separators and their outlines.
+        0xE0B0 => polygon(&[(0.0, 0.0), (cw, ch / 2.0), (0.0, ch)]),
+        0xE0B1 => line(&[(0.0, 0.0), (cw - t, ch / 2.0), (0.0, ch)]),
+        0xE0B2 => polygon(&[(cw, 0.0), (0.0, ch / 2.0), (cw, ch)]),
+        0xE0B3 => line(&[(cw, 0.0), (t, ch / 2.0), (cw, ch)]),
+        0xE0B4 => vec![Shape::Disc { x: cw - ch / 2.0, y: ch / 2.0, r: ch / 2.0 }],
+        0xE0B5 => vec![Shape::Ring { x: cw - ch / 2.0, y: ch / 2.0, r: ch / 2.0, t }],
+        0xE0B6 => vec![Shape::Disc { x: ch / 2.0, y: ch / 2.0, r: ch / 2.0 }],
+        0xE0B7 => vec![Shape::Ring { x: ch / 2.0, y: ch / 2.0, r: ch / 2.0, t }],
+        0xE0B8 => polygon(&[(0.0, 0.0), (cw, ch), (0.0, ch)]),
+        0xE0B9 | 0xE0BF => line(&[(0.0, 0.0), (cw, ch)]),
+        0xE0BA => polygon(&[(cw, 0.0), (cw, ch), (0.0, ch)]),
+        0xE0BB | 0xE0BD => line(&[(0.0, ch), (cw, 0.0)]),
+        0xE0BC => polygon(&[(0.0, 0.0), (cw, 0.0), (0.0, ch)]),
+        0xE0BE => polygon(&[(0.0, 0.0), (cw, 0.0), (cw, ch)]),
+        _ => rects(c, cw, ch).unwrap_or_default().into_iter().map(Shape::Rect).collect(),
+    }
+}
+
+/// Dots 1-8 of a braille cell, as two columns of four.
+fn braille(bits: u32, cw: f32, ch: f32) -> Vec<Shape> {
+    const PLACES: [(f32, f32); 8] =
+        [(0.0, 0.0), (0.0, 1.0), (0.0, 2.0), (1.0, 0.0), (1.0, 1.0), (1.0, 2.0), (0.0, 3.0), (1.0, 3.0)];
+    let r = (cw / 2.0).min(ch / 4.0) * 0.34;
+    let dots = PLACES.iter().enumerate().filter(|(i, _)| bits >> i & 1 == 1);
+    dots.map(|(_, (x, y))| Shape::Disc { x: (x + 0.5) * cw / 2.0, y: (y + 0.5) * ch / 4.0, r }).collect()
+}
+
+/// A 2×3 mosaic, bits in reading order.
+fn sextant(bits: u32, cw: f32, ch: f32) -> Vec<Shape> {
+    let (hw, third) = ((cw / 2.0).round(), ch / 3.0);
+    let edge = |i: u32| if i == 3 { ch } else { (third * i as f32).round() };
+    let cells = (0..6).filter(|i| bits >> i & 1 == 1);
+    cells
+        .map(|i| {
+            let (x, w) = if i % 2 == 0 { (0.0, hw) } else { (hw, cw - hw) };
+            Shape::Rect(rect(x, edge(i / 2), w, edge(i / 2 + 1) - edge(i / 2)))
+        })
+        .collect()
+}
+
+/// How many dashes a dashed line has per cell.
+fn dashes(cp: u32) -> Option<u32> {
+    match cp {
+        0x2504..=0x2507 => Some(3),
+        0x2508..=0x250B => Some(4),
+        0x254C..=0x254F => Some(2),
+        _ => None,
+    }
+}
+
+/// Cut a line that crosses the cell into `n` dashes.
+fn dashed(r: Rect, n: u32, cw: f32, ch: f32) -> Vec<Rect> {
+    let horizontal = r.w > r.h;
+    let step = if horizontal { cw } else { ch } / n as f32;
+    let len = (step * 0.6).max(1.0);
+    (0..n)
+        .map(|i| {
+            let at = step * i as f32 + (step - len) / 2.0;
+            if horizontal { rect(at, r.y, len, r.h) } else { rect(r.x, at, r.w, len) }
+        })
+        .collect()
+}
+
+/// Rectangles for `c`, for the characters made only of those.
+fn rects(c: char, cw: f32, ch: f32) -> Option<Vec<Rect>> {
     let cp = c as u32;
     if let Some(a) = arms(c) {
-        return Some(lines(a, cw, ch));
+        let v = lines(a, cw, ch);
+        return Some(match (dashes(cp), v.first()) {
+            (Some(n), Some(r)) => {
+                // Both halves of the line are the same stroke: rebuild it whole.
+                let whole = if a[1] > 0 { rect(0.0, r.y, cw, r.h) } else { rect(r.x, 0.0, r.w, ch) };
+                dashed(whole, n, cw, ch)
+            }
+            _ => v,
+        });
     }
     let (w8, h8) = (cw / 8.0, ch / 8.0);
     let q = |ul: bool, ur: bool, ll: bool, lr: bool| {
@@ -208,7 +336,7 @@ pub fn rects(c: char, cw: f32, ch: f32) -> Option<Vec<Rect>> {
 }
 
 fn lines([up, right, down, left]: [u8; 4], cw: f32, ch: f32) -> Vec<Rect> {
-    let light = (cw.min(ch) / 9.0).round().max(1.0);
+    let light = light(cw, ch);
     let thick = |w: u8| match w {
         1 => light,
         2 => light * 2.0,
@@ -266,7 +394,58 @@ mod tests {
         assert!(BOX_ARMS.windows(2).all(|w| w[0].0 < w[1].0));
         // Everything in U+2500..U+257F except the three diagonals.
         assert_eq!(BOX_ARMS.len(), 128 - 3);
-        assert!(!is_builtin('╱') && !is_builtin('a') && is_builtin('█') && is_builtin('╭'));
+    }
+
+    #[test]
+    fn everything_builtin_is_drawn() {
+        for cp in (0x2500..=0x259F).chain(0x2801..=0x28FF).chain(0xE0B0..=0xE0BF).chain(0x1FB00..=0x1FB3B) {
+            let c = char::from_u32(cp).unwrap();
+            assert!(is_builtin(c), "{cp:x}");
+            assert!(!shapes(c, CW, CH).is_empty(), "{cp:x} draws nothing");
+        }
+        assert!(shapes('\u{2800}', CW, CH).is_empty(), "blank braille is blank");
+        for c in ['a', ' ', '\u{e0a0}', '✔'] {
+            assert!(!is_builtin(c) && shapes(c, CW, CH).is_empty(), "{c}");
+        }
+    }
+
+    #[test]
+    fn braille_dots_are_where_unicode_puts_them() {
+        let centers = |c| -> Vec<(bool, i32)> {
+            let place = |s: &Shape| match s {
+                Shape::Disc { x, y, .. } => (*x > CW / 2.0, (y / CH * 4.0) as i32),
+                _ => unreachable!(),
+            };
+            shapes(c, CW, CH).iter().map(place).collect()
+        };
+        assert_eq!(centers('⠁'), [(false, 0)]);
+        assert_eq!(centers('⠈'), [(true, 0)]);
+        assert_eq!(centers('⡀'), [(false, 3)]);
+        assert_eq!(centers('⢀'), [(true, 3)]);
+        assert_eq!(centers('⣿').len(), 8);
+    }
+
+    #[test]
+    fn sextants_match_their_names() {
+        let cells = |c: char| -> Vec<(bool, u32)> {
+            let place = |s: &Shape| match s {
+                Shape::Rect(r) => (r.x > 0.0, (r.y / CH * 3.0).round() as u32),
+                _ => unreachable!(),
+            };
+            shapes(c, CW, CH).iter().map(place).collect()
+        };
+        assert_eq!(cells('\u{1FB00}'), [(false, 0)], "sextant-1");
+        assert_eq!(cells('\u{1FB14}'), [(true, 0), (false, 1), (false, 2)], "sextant-235");
+        assert_eq!(cells('\u{1FB3B}').len(), 5, "sextant-23456");
+    }
+
+    #[test]
+    fn dashed_lines_have_gaps() {
+        assert_eq!(rects('╌', CW, CH).unwrap().len(), 2);
+        assert_eq!(rects('┆', CW, CH).unwrap().len(), 3);
+        let r = rects('┈', CW, CH).unwrap();
+        assert_eq!(r.len(), 4);
+        assert!(r.windows(2).all(|w| w[0].x + w[0].w < w[1].x), "{r:?}");
     }
 
     #[test]

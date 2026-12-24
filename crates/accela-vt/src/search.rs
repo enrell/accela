@@ -38,13 +38,17 @@ pub fn find_all(term: &Term, query: &str) -> Vec<Match> {
                 if cell.attrs.has(flags::WIDE_SPACER) {
                     continue;
                 }
-                chars.push(fold(cell.c, case_sensitive));
-                cells.push(Point { line, col });
+                // Accents and emoji sequences live next to the cell they modify.
+                let attached = if cell.attrs.has(flags::COMBINING) { row.combining_at(col) } else { None };
+                for c in std::iter::once(cell.c).chain(attached.unwrap_or("").chars()) {
+                    chars.push(fold(c, case_sensitive));
+                    cells.push(Point { line, col });
+                }
             }
             // Rows are padded to the width; a non-wrapped row's trailing blanks can't
             // be part of a match that continues on the next line, so no join is needed.
             line += 1;
-            if !row.wrapped || line >= end {
+            if !term.continues(line - 1) || line >= end {
                 break;
             }
         }
@@ -145,6 +149,18 @@ mod tests {
         assert_eq!((m[0].start.col, m[0].end.col), (2, 5));
         assert_eq!(find_all(&t, "CAFÉ").len(), 0);
         assert_eq!(find_all(&t, "café").len(), 1);
+    }
+
+    #[test]
+    fn accents_and_emoji_sequences() {
+        // What gets copied from the screen can be searched for.
+        let t = term("e\u{301}t ❤\u{fe0f} 🇧🇷 e", 20, 1);
+        for q in ["e\u{301}t", "❤\u{fe0f}", "🇧🇷"] {
+            let m = find_all(&t, q);
+            assert_eq!(m.len(), 1, "{q}");
+            assert_eq!(text(&t, &m[0]), q);
+        }
+        assert_eq!(find_all(&t, "e").len(), 2);
     }
 
     #[test]

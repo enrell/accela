@@ -110,34 +110,99 @@ pub struct Row {
     /// Zero-width characters (combining marks, ZWJ sequences, variation selectors)
     /// attached to a column. Sparse: almost always empty.
     pub combining: Vec<(u16, Box<str>)>,
-    /// Shell-integration mark (OSC 133) for this line.
-    pub mark: Mark,
+    /// Shell-integration marks (OSC 133) on this line. Boxed because almost no line has any.
+    marks: Option<Box<Marks>>,
     /// High-water mark: every cell at index `>= dirty` is `Cell::default()`. An upper
     /// bound kept by every mutator, so resetting or trimming a row touches only what was
     /// written (a 7-char line in a 200-column terminal costs 7 cells, not 200).
     dirty: u16,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mark {
-    #[default]
-    None,
+/// What a shell-integration mark says about the spot it sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    /// OSC 133;A.
     PromptStart,
-    CommandStart,
+    /// OSC 133;B: what the user types starts here.
+    InputStart,
+    /// OSC 133;C.
     OutputStart,
-    CommandEnd(i32),
+    /// OSC 133;D (exclusive).
+    OutputEnd,
 }
+
+/// A shell-integration mark. A line can hold several: the end of one command's output,
+/// the next prompt and the start of its input usually share one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub kind: MarkKind,
+    /// May be one past the last column (the text before the mark filled the line).
+    pub col: u16,
+    /// The command block it belongs to (see [`crate::blocks::CommandBlock::id`]); 0 for a
+    /// prompt that was abandoned (Ctrl+C, empty Enter).
+    pub block: u32,
+}
+
+/// Marks of one line, oldest first.
+type Marks = Vec<Mark>;
 
 impl Row {
     pub fn new(cols: usize, blank: Cell) -> Self {
         let dirty = if blank.is_default_blank() { 0 } else { cols as u16 };
-        Self { cells: vec![blank; cols], wrapped: false, combining: Vec::new(), mark: Mark::None, dirty }
+        Self { cells: vec![blank; cols], wrapped: false, combining: Vec::new(), marks: None, dirty }
     }
 
-    /// A row holding exactly `cells` (e.g. a compact scrollback copy).
-    pub fn from_cells(cells: Vec<Cell>, wrapped: bool, combining: Vec<(u16, Box<str>)>, mark: Mark) -> Self {
-        let dirty = cells.len() as u16;
-        Self { cells, wrapped, combining, mark, dirty }
+    /// A copy for the scrollback: trailing blanks are not stored, and the zero-width
+    /// characters and marks are moved out of `self` rather than cloned.
+    pub(crate) fn take_history(&mut self) -> Self {
+        // The blanks at the end of a wrapped line are text: the words on either side of the
+        // wrap would run together without them.
+        let len = if self.wrapped { self.cells.len() } else { self.trimmed_len() };
+        Self {
+            cells: self.cells[..len].to_vec(),
+            wrapped: self.wrapped,
+            combining: std::mem::take(&mut self.combining),
+            marks: self.marks.take(),
+            dirty: len as u16,
+        }
+    }
+
+    pub fn marks(&self) -> &[Mark] {
+        self.marks.as_deref().map_or(&[], |m| m)
+    }
+
+    /// Whether a shell prompt starts on this line.
+    pub fn is_prompt_start(&self) -> bool {
+        self.marks().iter().any(|m| m.kind == MarkKind::PromptStart)
+    }
+
+    /// Add a mark, replacing the one of the same kind and block. Bounded: a program that
+    /// keeps printing marks without moving only keeps its last few.
+    pub(crate) fn set_mark(&mut self, mark: Mark) {
+        const MAX_PER_ROW: usize = 16;
+        self.clear_mark(mark.kind, mark.block);
+        let marks = self.marks.get_or_insert_default();
+        if marks.len() >= MAX_PER_ROW {
+            marks.remove(0);
+        }
+        marks.push(mark);
+    }
+
+    pub(crate) fn clear_mark(&mut self, kind: MarkKind, block: u32) {
+        self.retain_marks(|m| m.kind != kind || m.block != block);
+    }
+
+    pub(crate) fn retain_marks(&mut self, keep: impl FnMut(&Mark) -> bool) {
+        if let Some(marks) = &mut self.marks {
+            marks.retain(keep);
+            if marks.is_empty() {
+                self.marks = None;
+            }
+        }
+    }
+
+    pub(crate) fn clear_marks(&mut self) {
+        self.marks = None;
     }
 
     #[inline]
@@ -180,7 +245,7 @@ impl Row {
         }
         self.wrapped = false;
         self.combining.clear();
-        self.mark = Mark::None;
+        self.marks = None;
     }
 
     pub fn combining_at(&self, col: usize) -> Option<&str> {
@@ -412,9 +477,10 @@ impl Row {
         self.dirty = self.dirty.min(cols as u16);
     }
 
-    /// Shrink storage for scrollback: drop trailing default blanks.
+    /// Shrink storage for scrollback: drop trailing default blanks (except those of a
+    /// wrapped line, see [`Row::take_history`]).
     pub fn compact(&mut self) {
-        let n = self.trimmed_len();
+        let n = if self.wrapped { self.cells.len() } else { self.trimmed_len() };
         self.cells.truncate(n);
         self.dirty = n as u16;
         if self.cells.capacity() > n + 16 {
@@ -571,5 +637,36 @@ mod tests {
         let mut r = row("ab   ");
         r.compact();
         assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn wrapped_rows_keep_their_trailing_blanks() {
+        let mut r = row("ab   ");
+        r.wrapped = true;
+        assert_eq!(r.take_history().len(), 5);
+        r.compact();
+        assert_eq!(r.len(), 5);
+    }
+
+    #[test]
+    fn marks_are_replaced_and_bounded() {
+        let mut r = row("ab");
+        let m = |kind, col, block| Mark { kind, col, block };
+        assert!(r.marks().is_empty() && !r.is_prompt_start());
+        r.set_mark(m(MarkKind::PromptStart, 0, 1));
+        r.set_mark(m(MarkKind::InputStart, 2, 1));
+        r.set_mark(m(MarkKind::InputStart, 1, 1));
+        assert_eq!(r.marks(), [m(MarkKind::PromptStart, 0, 1), m(MarkKind::InputStart, 1, 1)]);
+        assert!(r.is_prompt_start());
+        r.clear_mark(MarkKind::PromptStart, 1);
+        r.clear_mark(MarkKind::InputStart, 1);
+        assert!(r.marks.is_none());
+        for i in 0..1000 {
+            r.set_mark(m(MarkKind::OutputEnd, 0, i));
+        }
+        assert_eq!(r.marks().len(), 16);
+        assert_eq!(r.marks()[15].block, 999);
+        r.reset(2, Cell::default());
+        assert!(r.marks().is_empty());
     }
 }

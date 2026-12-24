@@ -884,7 +884,9 @@ impl crate::Keystroke {
                     // terminal can send the application-keypad codes for them; other
                     // keypad keys (navigation with NumLock off, operators) are unchanged.
                     let stripped = name.replace("kp_", "");
-                    if stripped == "enter" || (stripped.len() == 1 && stripped.as_bytes()[0].is_ascii_digit()) {
+                    if stripped == "enter"
+                        || (stripped.len() == 1 && stripped.as_bytes()[0].is_ascii_digit())
+                    {
                         name
                     } else {
                         stripped
@@ -933,6 +935,26 @@ impl crate::Keystroke {
             key,
             key_char,
         }
+    }
+
+    /// accela patch: this key press only advanced a compose sequence. `from_xkb` names a dead key
+    /// after the ASCII character that a US keyboard has there, and an application that types
+    /// `key` when there is no `key_char` typed it: "n'ão" for "não" on a Brazilian keyboard.
+    /// These names can't be mistaken for a character.
+    pub(super) fn set_composing(&mut self, keysym: Keysym) {
+        let name = xkb::keysym_get_name(keysym);
+        self.key = if name.starts_with("dead_") {
+            name
+        } else {
+            format!("compose_{name}")
+        };
+        self.key_char = None;
+    }
+
+    /// Whether the key may take part in a compose sequence. Ctrl+` is a shortcut even where ` is
+    /// a dead key.
+    pub(super) fn can_compose(&self) -> bool {
+        !self.modifiers.control && !self.modifiers.alt && !self.modifiers.platform
     }
 
     /**
@@ -1043,5 +1065,23 @@ mod tests {
             zero,
             Point::new(px(5.0), px(5.1))
         ),);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn keys_of_a_compose_sequence_have_no_typeable_name() {
+        for (keysym, name) in [
+            (Keysym::dead_tilde, "dead_tilde"),
+            (Keysym::e, "compose_e"),
+            (Keysym::space, "compose_space"),
+        ] {
+            let mut keystroke = crate::Keystroke {
+                key: "'".into(),
+                key_char: Some("'".into()),
+                ..Default::default()
+            };
+            keystroke.set_composing(keysym);
+            assert_eq!((keystroke.key.as_str(), keystroke.key_char), (name, None));
+        }
     }
 }

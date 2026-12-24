@@ -1,0 +1,585 @@
+//! A terminal pane: owns a [`Term`] and its PTY, turns GPUI input into terminal input and
+//! paints [`crate::frame::Frame`]s.
+
+mod blocks;
+mod find;
+mod hints;
+mod info;
+mod keyboard;
+mod mouse;
+mod paint;
+
+pub use info::{PaneInfo, Status};
+pub use keyboard::Input;
+
+use crate::Launch;
+use crate::app;
+use crate::config::{Config, CursorStyle as CursorSetting};
+use crate::session::PaneState;
+use accela_pty::{Command, Pty};
+use accela_sys::profiles::{self, Profile, ShellKind};
+use accela_sys::{git::GitInfo, integration, process::Process};
+use accela_vt::selection::Selection;
+use accela_vt::{CursorShape, Event, Term};
+use gpui::{
+    App, Bounds, Context, FocusHandle, Focusable, Font, FontFallbacks, FontFeatures, Pixels, Point, SharedString, Task,
+    Window, font, prelude::*, px,
+};
+use std::cell::Cell;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+/// Max bytes parsed per UI turn; keeps the UI responsive under `cat /dev/urandom`.
+const MAX_BATCH: usize = 1 << 20;
+/// Programs get this long to finish a synchronized update (mode 2026) before we draw anyway.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+const BLINK_INTERVAL: Duration = Duration::from_millis(530);
+/// A shell that fails this soon never worked: keep its message on screen.
+const EARLY_EXIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq)]
+struct Metrics {
+    font_size: f32,
+    cell_w: Pixels,
+    cell_h: Pixels,
+}
+
+/// What a terminal tells its window.
+#[derive(Clone, Debug)]
+pub enum TerminalEvent {
+    /// The program exited: close this pane.
+    Exited,
+    /// Something in [`PaneInfo`] changed.
+    Info,
+    Bell,
+    CommandDone {
+        command: String,
+        exit: Option<i32>,
+        elapsed_ms: u64,
+    },
+    /// Input to repeat in the other panes of the tab.
+    Input(Input),
+    /// Pasting this would run it line by line.
+    ConfirmPaste(String),
+    Menu {
+        position: Point<Pixels>,
+        link: Option<String>,
+    },
+    Toast(&'static str, SharedString),
+}
+
+impl gpui::EventEmitter<TerminalEvent> for TerminalView {}
+
+pub struct TerminalView {
+    term: Term,
+    pty: Pty,
+    writer: mpsc::Sender<Vec<u8>>,
+    launch: Launch,
+    shell: ShellKind,
+    started: Instant,
+    /// The program ended with an error right away; waiting for a key to close.
+    failed: bool,
+
+    focus: FocusHandle,
+    focused: bool,
+    config: Arc<Config>,
+    font: Font,
+    font_size: f32,
+    metrics: Option<Metrics>,
+    /// The cell grid's area in window coordinates (from the last prepaint).
+    grid_bounds: Bounds<Pixels>,
+    /// Don't resize the grid while the pane is changing size step by step.
+    hold: Cell<bool>,
+
+    info: PaneInfo,
+    process: Option<Process>,
+    git: Option<GitInfo>,
+    /// Directory according to the system, for shells that don't report it.
+    probed_cwd: Option<String>,
+    /// Title set by the running program (not by the shell).
+    program_title: Option<String>,
+    shell_title: String,
+    probe: Option<Task<()>>,
+    probe_again: bool,
+
+    search: Option<find::Search>,
+    hints: Option<hints::Hints>,
+    selection: Option<Selection>,
+    mouse: mouse::Mouse,
+    marked_text: Option<String>,
+    broadcast: bool,
+
+    cursor_on: bool,
+    blink_epoch: u64,
+    blink_task: Option<Task<()>>,
+    sync_task: Option<Task<()>>,
+    images: crate::images::ImageCache,
+}
+
+/// Start the program for `launch`. If it can't be started, say why in the terminal and
+/// fall back to a shell that always exists.
+fn start(launch: &mut Launch, config: &Config, cx: &App) -> (Pty, ShellKind, Option<String>) {
+    let state = app::state(cx);
+    let base = |program: &str, args: &[String]| {
+        let cmd = args.iter().fold(Command::new(program), |c, a| c.arg(a.clone()));
+        crate::PRIVATE_ENV.get().into_iter().flatten().fold(cmd, |c, var| c.env_remove(*var))
+    };
+    let mut kind = ShellKind::Other;
+    let cmd = match launch.command.as_deref() {
+        Some([program, args @ ..]) => {
+            let cmd = base(program, args);
+            match launch.cwd.as_ref().filter(|d| std::path::Path::new(d).is_dir()) {
+                Some(dir) => cmd.cwd(dir),
+                None => cmd,
+            }
+        }
+        _ => {
+            let profile = launch.profile.clone().unwrap_or_else(|| state.default_profile());
+            kind = profile.kind;
+            let (program, args, dir) = profiles::command_for(&profile, launch.cwd.as_deref());
+            let scripts = state.integration.as_deref().filter(|_| config.shell_integration);
+            let injected = scripts.and_then(|s| integration::inject(kind, &program, &args, s));
+            let cmd = match injected {
+                Some(i) => i.env.iter().fold(base(&program, &i.args), |c, (k, v)| c.env(k.clone(), v.clone())),
+                None => base(&program, &args),
+            };
+            match dir {
+                Some(d) => cmd.cwd(d),
+                None => cmd,
+            }
+        }
+    };
+    let (cols, rows) = (80, 24);
+    match Pty::spawn(&cmd, cols, rows) {
+        Ok(p) => (p, kind, None),
+        Err(e) => {
+            let message = format!("accela: cannot start {}: {e}", cmd.program);
+            eprintln!("{message}");
+            launch.command = None;
+            launch.profile = None;
+            let fallback = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+            let pty = Pty::spawn(&base(fallback, &[]), cols, rows).expect("cannot start any shell");
+            (pty, ShellKind::from_program(fallback), Some(message))
+        }
+    }
+}
+
+fn terminal_font(config: &Config) -> Font {
+    Font {
+        features: if config.ligatures { FontFeatures::default() } else { no_ligatures() },
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            crate::config::BUILTIN_FONT.to_string(),
+            crate::config::BUILTIN_SYMBOLS.to_string(),
+        ])),
+        ..font(config.font_family.clone())
+    }
+}
+
+fn no_ligatures() -> FontFeatures {
+    FontFeatures(Arc::new(["calt", "liga", "clig"].map(|f| (f.to_string(), 0)).to_vec()))
+}
+
+impl TerminalView {
+    pub fn new(mut launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = app::config(cx);
+        let (pty, shell, problem) = start(&mut launch, &config, cx);
+
+        // Reader thread → bounded channel: if the UI falls behind, the PTY applies
+        // backpressure to the program instead of us buffering unboundedly.
+        let mut reader = pty.reader().expect("pty reader");
+        let (tx, rx) = async_channel::bounded::<Vec<u8>>(16);
+        std::thread::Builder::new()
+            .name("pty-reader".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; 256 * 1024];
+                // `read_batch` drains everything already available: programs that write
+                // line by line would otherwise wake the UI thread for every line.
+                while let Ok((len, eof)) = reader.read_batch(&mut buf) {
+                    if (len > 0 && tx.send_blocking(buf[..len].to_vec()).is_err()) || eof {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn pty reader");
+
+        // Writer thread: a big paste into a program that isn't reading must not block the UI.
+        let mut w = pty.writer().expect("pty writer");
+        let (writer, wrx) = mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("pty-writer".into())
+            .spawn(move || {
+                for chunk in wrx {
+                    if w.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn pty writer");
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut batch = Vec::with_capacity(64 * 1024);
+            while let Ok(chunk) = rx.recv().await {
+                batch.clear();
+                batch.extend_from_slice(&chunk);
+                while batch.len() < MAX_BATCH {
+                    match rx.try_recv() {
+                        Ok(more) => batch.extend_from_slice(&more),
+                        Err(_) => break,
+                    }
+                }
+                if this.update(cx, |view, cx| view.process_output(&batch, cx)).is_err() {
+                    return;
+                }
+            }
+            Self::on_exit(this, cx).await;
+        })
+        .detach();
+
+        let focus = cx.focus_handle();
+        cx.on_focus(&focus, window, |view, _, cx| {
+            view.focused = true;
+            view.term.focus_changed(true);
+            view.flush_output();
+            view.restart_blink(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.on_blur(&focus, window, |view, _, cx| {
+            view.focused = false;
+            view.term.focus_changed(false);
+            view.flush_output();
+            view.blink_task = None;
+            view.cursor_on = true;
+            cx.notify();
+        })
+        .detach();
+        cx.observe_global::<app::AppState>(Self::on_app_state).detach();
+
+        let mut term = Term::with_scrollback(80, 24, config.scrollback);
+        if let Some(p) = &problem {
+            term.feed(format!("\x1b[31m{p}\x1b[0m\r\n").as_bytes());
+        }
+        let mut view = Self {
+            term,
+            pty,
+            writer,
+            launch,
+            shell,
+            started: Instant::now(),
+            failed: false,
+            focus,
+            focused: false,
+            font: terminal_font(&config),
+            font_size: config.font_size,
+            config,
+            metrics: None,
+            grid_bounds: Bounds::default(),
+            hold: Cell::new(false),
+            info: PaneInfo::default(),
+            process: None,
+            git: None,
+            probed_cwd: None,
+            program_title: None,
+            shell_title: String::new(),
+            probe: None,
+            probe_again: false,
+            search: None,
+            hints: None,
+            selection: None,
+            mouse: Default::default(),
+            marked_text: None,
+            broadcast: false,
+            cursor_on: true,
+            blink_epoch: 0,
+            blink_task: None,
+            sync_task: None,
+            images: Default::default(),
+        };
+        view.apply_config(cx);
+        view.info = view.make_info();
+        view.schedule_probe(cx);
+        view
+    }
+
+    /// The program closed its terminal: find out how it ended.
+    async fn on_exit(this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext) {
+        let mut code = None;
+        // The exit status can arrive a moment after the output ends.
+        for _ in 0..50 {
+            match this.update(cx, |v, _| v.pty.try_wait()) {
+                Ok(Ok(Some(c))) => {
+                    code = Some(c);
+                    break;
+                }
+                Ok(Ok(None)) => cx.background_executor().timer(Duration::from_millis(10)).await,
+                Ok(Err(_)) => break,
+                Err(_) => return,
+            }
+        }
+        let _ = this.update(cx, |v, cx| match code {
+            Some(c) if c != 0 && v.started.elapsed() < EARLY_EXIT => {
+                v.failed = true;
+                let note = format!("\r\n\x1b[0;2m[ended with code {c}; press Enter to close]\x1b[0m\x1b[?25l");
+                v.term.feed(note.as_bytes());
+                cx.notify();
+            }
+            _ => cx.emit(TerminalEvent::Exited),
+        });
+    }
+
+    // ---- what the window asks ----
+
+    pub fn info(&self) -> &PaneInfo {
+        &self.info
+    }
+
+    /// How to open another terminal like this one, in the same place.
+    pub fn launch_again(&self) -> Launch {
+        Launch { command: None, profile: self.launch.profile.clone(), cwd: self.info.local_cwd() }
+    }
+
+    pub fn state(&self) -> PaneState {
+        PaneState { cwd: self.info.local_cwd(), profile: self.launch.profile.as_ref().map(|p: &Profile| p.id.clone()) }
+    }
+
+    /// Names of the programs that closing this pane would stop.
+    pub fn running_programs(&self) -> Vec<String> {
+        if self.failed {
+            return Vec::new();
+        }
+        let list = accela_sys::process::running_children(self.pty.process_id(), self.pty.foreground_group());
+        let describe = |p: &Process| if p.cmdline.is_empty() { p.name.clone() } else { p.cmdline.join(" ") };
+        list.iter().map(|p| describe(p).chars().take(80).collect()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn screen_text(&self) -> Vec<String> {
+        self.term.screen_text()
+    }
+
+    #[cfg(test)]
+    pub fn background(&self) -> accela_vt::Rgb {
+        self.term.background()
+    }
+
+    pub fn hold_size(&self, hold: bool) {
+        self.hold.set(hold);
+    }
+
+    pub fn set_broadcast(&mut self, on: bool) {
+        self.broadcast = on;
+    }
+
+    // ---- configuration ----
+
+    fn on_app_state(&mut self, cx: &mut Context<Self>) {
+        self.apply_config(cx);
+        cx.notify();
+    }
+
+    fn apply_config(&mut self, cx: &mut Context<Self>) {
+        let config = app::config(cx);
+        let scheme = app::state(cx).scheme.clone();
+        if *self.term.theme() != scheme.term {
+            self.term.set_theme(scheme.term.clone());
+            self.flush_output();
+        }
+        if config.font_size != self.config.font_size {
+            self.font_size = config.font_size;
+        }
+        self.font = terminal_font(&config);
+        self.metrics = None;
+        let shape = match config.cursor_shape {
+            CursorSetting::Block => CursorShape::Block,
+            CursorSetting::Bar => CursorShape::Bar,
+            CursorSetting::Underline => CursorShape::Underline,
+        };
+        self.term.set_default_cursor(shape, config.cursor_blink);
+        self.config = config;
+        self.restart_blink(cx);
+    }
+
+    // ---- output ----
+
+    fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let bytes = bytes.into();
+        if !bytes.is_empty() {
+            let _ = self.writer.send(bytes);
+        }
+    }
+
+    fn flush_output(&mut self) {
+        if self.term.has_output() {
+            let out = self.term.take_output();
+            self.write(out);
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn process_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let was_sync = self.term.modes().synchronized;
+        let blink_before = self.term.modes().cursor_blink;
+        self.term.set_now_ms(self.now_ms());
+        self.term.feed(bytes);
+        self.flush_output();
+        self.handle_events(cx);
+        self.schedule_probe(cx);
+        if let Some(s) = &mut self.search {
+            s.stale = true;
+        }
+        if self.hints.is_some() {
+            // What the labels point at has moved.
+            self.hints = None;
+        }
+        if self.term.modes().cursor_blink != blink_before {
+            self.restart_blink(cx);
+        }
+        if self.term.modes().synchronized {
+            // Hold the frame until the update completes, but never longer than SYNC_TIMEOUT.
+            if !was_sync || self.sync_task.is_none() {
+                self.sync_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SYNC_TIMEOUT).await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.sync_task = None;
+                        cx.notify();
+                    });
+                }));
+            }
+            return;
+        }
+        self.sync_task = None;
+        if self.term.take_dirty() {
+            cx.notify();
+        }
+    }
+
+    fn handle_events(&mut self, cx: &mut Context<Self>) {
+        for ev in self.term.take_events() {
+            self.on_term_event(ev, cx);
+        }
+        self.refresh_info(cx);
+    }
+
+    fn on_term_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        match ev {
+            Event::Title(t) => self.set_title(t),
+            Event::Clipboard { target: 'p', data } => app::write_primary(cx, data),
+            Event::Clipboard { data, .. } => app::write_clipboard(cx, data),
+            Event::Notify { title, body } => {
+                let title = if title.is_empty() { self.info.title.clone() } else { title };
+                accela_sys::notify::notify(&title, &body);
+            }
+            Event::Bell => cx.emit(TerminalEvent::Bell),
+            Event::Cwd(_) => {
+                self.git = None;
+                if let Some(dir) = self.make_info().local_cwd() {
+                    cx.defer(move |cx| app::visit_dir(cx, &dir));
+                }
+            }
+            Event::CommandStarted { .. } => self.program_title = None,
+            Event::CommandFinished { id } => {
+                self.program_title = None;
+                let Some(b) = self.term.command(id) else { return };
+                let command = b.command.clone().unwrap_or_default();
+                let elapsed_ms = b.duration_ms().unwrap_or(0);
+                cx.emit(TerminalEvent::CommandDone { command, exit: b.exit, elapsed_ms });
+            }
+            Event::Prompt | Event::Progress(_) => {}
+        }
+    }
+
+    // ---- cursor blink ----
+
+    /// The blink timer only runs while it's visible work: focused and requested.
+    fn should_blink(&self) -> bool {
+        self.config.cursor_blink && self.term.modes().cursor_blink && self.focused && !self.failed
+    }
+
+    fn restart_blink(&mut self, cx: &mut Context<Self>) {
+        self.cursor_on = true;
+        self.blink_epoch += 1;
+        if !self.should_blink() {
+            self.blink_task = None;
+            return;
+        }
+        let epoch = self.blink_epoch;
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK_INTERVAL).await;
+                let alive = this.update(cx, |v, cx| {
+                    if v.blink_epoch != epoch {
+                        return false;
+                    }
+                    v.cursor_on = !v.cursor_on;
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    // ---- geometry ----
+
+    fn metrics(&mut self, window: &mut Window) -> Metrics {
+        if let Some(m) = self.metrics
+            && m.font_size == self.font_size
+        {
+            return m;
+        }
+        let ts = window.text_system();
+        let font_id = ts.resolve_font(&self.font);
+        let size_px = px(self.font_size);
+        let cell_w = ts.advance(font_id, size_px, 'm').map(|s| s.width).unwrap_or(px(self.font_size * 0.6));
+        // Whole device pixels: otherwise columns land between pixels and text looks uneven.
+        let scale = window.scale_factor();
+        let cell_w = px((f32::from(cell_w) * scale).round().max(1.0) / scale);
+        let cell_h = px((self.font_size * self.config.line_height * scale).round().max(1.0) / scale);
+        let m = Metrics { font_size: self.font_size, cell_w, cell_h };
+        self.metrics = Some(m);
+        m
+    }
+
+    /// Size the grid to `bounds` (the pane's content area).
+    fn fit(&mut self, bounds: Bounds<Pixels>, window: &mut Window) -> Metrics {
+        let m = self.metrics(window);
+        self.grid_bounds = bounds;
+        if self.hold.get() {
+            return m;
+        }
+        let cols = (f32::from(bounds.size.width) / f32::from(m.cell_w)).floor().clamp(2.0, 4096.0) as usize;
+        let rows = (f32::from(bounds.size.height) / f32::from(m.cell_h)).floor().clamp(1.0, 4096.0) as usize;
+        let (cw, ch) = (f32::from(m.cell_w).round() as u16, f32::from(m.cell_h).round() as u16);
+        self.term.set_cell_size(cw, ch);
+        if cols != self.term.cols() || rows != self.term.rows() {
+            self.term.resize(cols, rows);
+            self.selection = None;
+            self.hints = None;
+            if let Some(s) = &mut self.search {
+                s.stale = true;
+            }
+            let (cols, rows) = (cols as u16, rows as u16);
+            let _ = self.pty.resize(cols, rows, cw.saturating_mul(cols), ch.saturating_mul(rows));
+        }
+        m
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_terminal(window, cx)
+    }
+}

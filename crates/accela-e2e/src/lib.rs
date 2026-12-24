@@ -1,10 +1,10 @@
 //! Test harness: run a real program under a PTY, emulate it with [`Term`], answer its
 //! queries exactly like the GUI does, and wait on screen conditions (never on sleeps).
 
-use accela_pty::{Command, Pty};
+use accela_pty::{Command, Pty, PtyWriter};
 use accela_vt::Term;
 use accela_vt::input::{InputModes, Key, KeyAction, KeyEvent, Mods, encode_key, encode_paste};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Session {
     pub term: Term,
     pty: Pty,
-    writer: std::fs::File,
+    writer: PtyWriter,
     rx: mpsc::Receiver<Vec<u8>>,
     pub exited: bool,
     _home: TempDir,
@@ -29,7 +29,8 @@ impl Drop for TempDir {
 }
 
 pub fn have(program: &str) -> bool {
-    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file())).unwrap_or(false)
+    let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH").map(|p| std::env::split_paths(&p).any(|d| d.join(&file).is_file())).unwrap_or(false)
 }
 
 /// Skip (return early) when a program isn't installed.
@@ -61,6 +62,11 @@ impl Session {
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
             .cwd(&home);
+        if cfg!(windows) {
+            for var in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                cmd = cmd.env(var, home.to_str().unwrap());
+            }
+        }
         for a in args {
             cmd = cmd.arg(*a);
         }
@@ -69,15 +75,10 @@ impl Session {
         let writer = pty.writer().unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = [0u8; 65536];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
+            let mut buf = vec![0u8; 65536];
+            while let Ok((len, eof)) = reader.read_batch(&mut buf) {
+                if tx.send(buf[..len].to_vec()).is_err() || eof {
+                    break;
                 }
             }
         });
@@ -158,7 +159,7 @@ impl Session {
         if let Some(bytes) = encode_key(&ev, &modes) {
             self.send(&bytes);
         }
-        if modes.kitty_flags & accela_vt::input::kitty::REPORT_EVENTS != 0 {
+        if modes.wants_release() {
             let ev = KeyEvent { action: KeyAction::Release, ..ev };
             if let Some(bytes) = encode_key(&ev, &modes) {
                 self.send(&bytes);

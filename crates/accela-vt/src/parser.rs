@@ -6,7 +6,9 @@
 
 const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 2;
-const MAX_OSC: usize = 4096;
+const MAX_OSC: usize = 16 * 1024;
+/// Clipboard writes (OSC 52) carry whole documents: 1 MiB of text in base64.
+const MAX_OSC_52: usize = (1 << 20) / 3 * 4 + 1024;
 
 /// Receiver of parsed actions.
 pub trait Perform {
@@ -146,6 +148,7 @@ pub struct Parser {
     ignoring: bool,
     osc: Vec<u8>,
     osc_seen_esc: bool,
+    osc_overflow: bool,
     utf8_buf: [u8; 4],
     utf8_len: usize,
     utf8_need: usize,
@@ -168,6 +171,7 @@ impl Parser {
             ignoring: false,
             osc: Vec::with_capacity(256),
             osc_seen_esc: false,
+            osc_overflow: false,
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_need: 0,
@@ -186,8 +190,16 @@ impl Parser {
                 if i > start {
                     p.print_ascii(&bytes[start..i]);
                 }
+                // And whole characters, without going byte by byte.
+                while let Some((c, len)) = decode_utf8(&bytes[i..]) {
+                    p.print(c);
+                    i += len;
+                }
                 if i >= bytes.len() {
                     break;
+                }
+                if (0x20..0x7f).contains(&bytes[i]) {
+                    continue;
                 }
             }
             self.byte(p, bytes[i]);
@@ -328,6 +340,7 @@ impl Parser {
                 b']' => {
                     self.osc.clear();
                     self.osc_seen_esc = false;
+                    self.osc_overflow = false;
                     self.state = State::OscString;
                 }
                 b'P' => {
@@ -458,8 +471,10 @@ impl Parser {
                     }
                     0x00..=0x1f => {}
                     _ => {
-                        if self.osc.len() < MAX_OSC {
+                        if self.osc.len() < MAX_OSC || (self.osc.len() < MAX_OSC_52 && self.osc.starts_with(b"52;")) {
                             self.osc.push(b);
+                        } else {
+                            self.osc_overflow = true;
                         }
                     }
                 }
@@ -492,17 +507,37 @@ impl Parser {
     }
 
     fn osc_end<P: Perform>(&mut self, p: &mut P, bell: bool) {
-        let mut parts: [&[u8]; 16] = [&[]; 16];
-        let mut n = 0;
-        for part in self.osc.split(|&c| c == b';') {
-            if n == parts.len() {
-                break;
+        // A title cut short is still a title, but half a clipboard is not what was copied.
+        if !(self.osc_overflow && self.osc.starts_with(b"52;")) {
+            let mut few: [&[u8]; 16] = [&[]; 16];
+            let count = self.osc.iter().filter(|&&c| c == b';').count() + 1;
+            let split = self.osc.split(|&c| c == b';');
+            if count <= few.len() {
+                split.zip(&mut few).for_each(|(part, slot)| *slot = part);
+                p.osc_dispatch(&few[..count], bell);
+            } else {
+                // Long palettes, URLs and titles with many semicolons.
+                p.osc_dispatch(&split.collect::<Vec<_>>(), bell);
             }
-            parts[n] = part;
-            n += 1;
         }
-        p.osc_dispatch(&parts[..n], bell);
+        if self.osc.capacity() > MAX_OSC {
+            self.osc = Vec::new();
+        }
     }
+}
+
+/// The first character of `s` and its length, if it's a complete multi-byte one.
+#[inline]
+fn decode_utf8(s: &[u8]) -> Option<(char, usize)> {
+    let tail = |i: usize| s.get(i).filter(|b| **b & 0xc0 == 0x80).map(|b| (*b & 0x3f) as u32);
+    let (v, min, len) = match *s.first()? as u32 {
+        b @ 0xc2..=0xdf => ((b & 0x1f) << 6 | tail(1)?, 0x80, 2),
+        b @ 0xe0..=0xef => ((b & 0x0f) << 12 | tail(1)? << 6 | tail(2)?, 0x800, 3),
+        b @ 0xf0..=0xf4 => ((b & 0x07) << 18 | tail(1)? << 12 | tail(2)? << 6 | tail(3)?, 0x1_0000, 4),
+        _ => return None,
+    };
+    // Overlong forms and surrogates are left to the slow path, which replaces them.
+    char::from_u32(v).filter(|_| v >= min).map(|c| (c, len))
 }
 
 #[cfg(test)]
@@ -595,6 +630,46 @@ mod tests {
     fn utf8_invalid_bytes_become_replacement() {
         assert_eq!(run(b"\xffa"), ["p\u{FFFD}", "pa"]);
         assert_eq!(run(b"\xc3a"), ["p\u{FFFD}", "pa"]);
+    }
+
+    #[test]
+    fn utf8_agrees_with_std_however_it_is_split() {
+        // Every sequence length, its limits, and overlong, surrogate and truncated forms.
+        let samples: &[&[u8]] = &[
+            "\u{80}\u{7ff}\u{800}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}é日🦀x".as_bytes(),
+            b"\xc0\x80x",
+            b"\xc3",
+            b"\xf4\x8f\xbf\xbfx",
+        ];
+        for s in samples {
+            let whole = run(s);
+            if let Ok(text) = std::str::from_utf8(s) {
+                assert_eq!(whole, text.chars().map(|c| format!("p{c}")).collect::<Vec<_>>());
+            }
+            for cut in 0..=s.len() {
+                let (mut p, mut log) = (Parser::new(), Log::default());
+                p.advance(&mut log, &s[..cut]);
+                p.advance(&mut log, &s[cut..]);
+                assert_eq!(log.0, whole, "{s:x?} split at {cut}");
+            }
+        }
+        for bad in [&b"\xe0\x80\x80x"[..], b"\xed\xa0\x80x", b"\xf0\x80\x80\x80x", b"\xf4\x90\x80\x80x"] {
+            let out = run(bad);
+            assert_eq!(out.last().unwrap(), "px");
+            assert!(out[..out.len() - 1].iter().all(|p| p == "p\u{fffd}"), "{bad:x?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn long_osc_strings() {
+        let osc = |body: String| run(format!("\x1b]{body}\x07").as_bytes());
+        // All parts arrive, however many.
+        let many = (0..100).map(|i| i.to_string()).collect::<Vec<_>>().join(";");
+        assert_eq!(osc(many.clone()), [format!("osc[{many}]")]);
+        // Capped, but the clipboard takes whole documents or nothing.
+        assert_eq!(osc(format!("2;{}", "x".repeat(100_000)))[0].len(), MAX_OSC + "osc[]".len());
+        assert_eq!(osc(format!("52;c;{}", "x".repeat(500_000)))[0].len(), 500_000 + "osc[52;c;]".len());
+        assert!(osc(format!("52;c;{}", "x".repeat(2_000_000))).is_empty());
     }
 
     #[test]

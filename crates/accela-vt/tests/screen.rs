@@ -138,6 +138,65 @@ fn tabs() {
 }
 
 #[test]
+fn custom_tab_stops_survive_a_resize() {
+    let mut t = term(20, 1);
+    t.feed(b"\x1b[3g\x1b[1;4H\x1bH\r");
+    t.resize(10, 1);
+    t.resize(200, 1);
+    t.feed(b"\tx\ty");
+    assert_eq!(t.cursor(), (0, 199));
+    assert_eq!(&t.screen_text()[0][..4], "   x");
+    // The default ones reach the new columns.
+    let mut t = term(10, 1);
+    t.resize(40, 1);
+    t.feed(b"\x1b[4I");
+    assert_eq!(t.cursor(), (0, 32));
+}
+
+#[test]
+fn the_character_in_the_last_column_is_safe_from_erase_to_the_right() {
+    // `grep --color` ends each match with EL; a match ending at the margin kept losing
+    // its last letter. Erasing after moving there still works.
+    assert_eq!(screen(5, 2, "abcde\x1b[K"), ["abcde", ""]);
+    assert_eq!(screen(5, 2, "x\r\nabcde\x1b[1;1Habcde\x1b[J"), ["abcde", ""]);
+    assert_eq!(screen(5, 2, "abcde\x1b[1;5H\x1b[K"), ["abcd", ""]);
+}
+
+#[test]
+fn backspace_after_the_last_column() {
+    // Like cursor left: from the last column to the one before it.
+    assert_eq!(screen(5, 2, "abcde\x08X"), ["abcXe", ""]);
+    assert_eq!(screen(5, 2, "abcde\x1b[DX"), ["abcXe", ""]);
+}
+
+#[test]
+fn restoring_a_cursor_that_was_never_saved() {
+    let mut t = term(5, 2);
+    t.feed(b"\x1b[3m\x1b[2;2H\x1b8");
+    assert_eq!(t.cursor(), (0, 0));
+    // Everything goes back to the defaults, and wrapping is one of them.
+    assert!(t.modes().autowrap);
+    t.feed(b"\x1b[!p\x1b[u");
+    assert!(t.modes().autowrap);
+}
+
+#[test]
+fn alternate_screen_saves_and_restores_the_cursor() {
+    // 1049 is DECSC + switch: position, attributes and origin mode come back, whatever the
+    // program saved on its own screen.
+    let mut t = term(10, 4);
+    t.feed(b"\x1b[31m\x1b[2;3H\x1b[?1049h");
+    assert_eq!(t.cursor(), (1, 2));
+    t.feed(b"\x1b[0m\x1b[4;4H\x1b7\x1b[?6h\x1b[?1049hx\x1b[?1049l");
+    assert_eq!(t.cursor(), (1, 2));
+    assert!(!t.modes().origin);
+    t.feed(b"y\x1b[?1049l");
+    assert_eq!(t.screen()[1].cells[2].attrs.fg, Color::Indexed(1));
+    // Leaving twice doesn't move the cursor.
+    assert_eq!(t.cursor(), (1, 3));
+}
+
+#[test]
 fn backspace_and_bell() {
     let mut t = term(5, 1);
     t.feed(b"ab\x08c\x07");
@@ -249,6 +308,92 @@ fn combining_marks_attach_to_previous_cell() {
     assert_eq!(t.screen_text(), ["x"]);
 }
 
+/// Text, first-cell width and cursor column after printing `s` on an empty line.
+fn cluster(s: &str) -> (String, bool, usize) {
+    let mut t = term(12, 2);
+    t.feed(s.as_bytes());
+    let r = &t.screen()[0];
+    (t.screen_text()[0].clone(), r.cells[0].attrs.has(flags::WIDE), t.cursor().1)
+}
+
+#[test]
+fn emoji_sequences_are_one_wide_character() {
+    for emoji in [
+        "❤\u{fe0f}",                                                // emoji presentation of a narrow character
+        "1\u{fe0f}\u{20e3}",                                        // keycap
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦",                         // family
+        "🏳\u{fe0f}\u{200d}🌈",                                      // rainbow flag
+        "❤\u{fe0f}\u{200d}🔥",                                      // heart on fire
+        "🤷\u{200d}♀\u{fe0f}",                                      // narrow character inside
+        "👍🏽",                                                       // skin tone
+        "☝🏽",                                                       // skin tone on a narrow character
+        "👩🏽\u{200d}💻",                                             // both
+        "🇧🇷",                                                       // flag
+        "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}", // tag sequence
+    ] {
+        assert_eq!(cluster(emoji), (emoji.into(), true, 2), "{emoji}");
+        let twice = emoji.repeat(2);
+        assert_eq!(cluster(&twice), (twice.clone(), true, 4), "{twice}");
+        // Byte by byte, too.
+        let mut t = term(12, 2);
+        emoji.bytes().for_each(|b| t.feed(&[b]));
+        assert_eq!((t.screen_text()[0].as_str(), t.cursor().1), (emoji, 2));
+    }
+    // Things that look like a sequence and aren't.
+    assert_eq!(cluster("a\u{200d}b"), ("a\u{200d}b".into(), false, 2));
+    assert_eq!(cluster("a\u{200d}👩"), ("a\u{200d}👩".into(), false, 3));
+    assert_eq!(cluster("a\u{fe0f}"), ("a\u{fe0f}".into(), false, 1));
+    assert_eq!(cluster("a🏽"), ("a🏽".into(), false, 3));
+    assert_eq!(cluster("❤"), ("❤".into(), false, 1));
+    assert_eq!(cluster("🇧"), ("🇧".into(), false, 1));
+    // Three letters: a flag and a loose one.
+    assert_eq!(cluster("🇧🇷🇧"), ("🇧🇷🇧".into(), true, 3));
+}
+
+#[test]
+fn clusters_only_join_the_character_before_the_cursor() {
+    let mut t = term(12, 2);
+    t.feed("👩\u{200d}\x1b[1;7H💻".as_bytes());
+    assert_eq!(t.cursor(), (0, 8));
+    t.feed("\r\u{fe0f}\x1b[2;1H👍\r🏽".as_bytes());
+    assert_eq!(t.screen_text()[1], "🏽");
+}
+
+#[test]
+fn clusters_at_the_right_margin() {
+    // No room to widen: the character stays, narrow, and the next one wraps as usual.
+    let mut t = term(4, 2);
+    t.feed("abc❤\u{fe0f}x".as_bytes());
+    assert_eq!(t.screen_text(), ["abc❤\u{fe0f}", "x"]);
+    // Exactly enough.
+    let mut t = term(4, 2);
+    t.feed("ab❤\u{fe0f}x".as_bytes());
+    assert_eq!(t.screen_text(), ["ab❤\u{fe0f}", "x"]);
+    // A flag is never split in a way that loses a letter.
+    let mut t = term(4, 2);
+    t.feed("abc🇧🇷x".as_bytes());
+    assert_eq!(t.screen_text(), ["abc🇧", "🇷x"]);
+    // Widening over the first half of another wide character, and pushing text in insert mode.
+    let mut t = term(8, 1);
+    t.feed("a日b\r❤\u{fe0f}".as_bytes());
+    assert_eq!(t.screen_text(), ["❤\u{fe0f} b"]);
+    let mut t = term(8, 1);
+    t.feed("abc\r\x1b[4h❤\u{fe0f}".as_bytes());
+    assert_eq!(t.screen_text(), ["❤\u{fe0f}abc"]);
+}
+
+#[test]
+fn grapheme_clusters_can_be_turned_off() {
+    let mut t = term(12, 1);
+    t.feed("\x1b[?2027l👨\u{200d}👩❤\u{fe0f}🇧🇷".as_bytes());
+    assert_eq!(t.cursor(), (0, 2 + 2 + 1 + 2));
+}
+
+#[test]
+fn c1_controls_in_utf8_are_not_text() {
+    assert_eq!(screen(5, 1, "a\u{85}\u{9b}b"), ["ab"]);
+}
+
 #[test]
 fn dec_special_graphics() {
     assert_eq!(screen(5, 1, "\x1b(0lqk\x1b(Bq"), ["┌─┐q"]);
@@ -265,6 +410,8 @@ fn repeat_last_character() {
     let mut t = term(10, 2);
     t.feed(b"x\x1b[65535b");
     assert_eq!(t.screen_text(), ["xxxxxxxxxx", "x"]);
+    // Wide characters are repeated whole and wrap whole.
+    assert_eq!(screen(5, 2, "日\x1b[2bx"), ["日日", "日x"]);
 }
 
 #[test]

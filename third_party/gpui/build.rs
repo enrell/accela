@@ -1,5 +1,6 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 #![cfg_attr(any(not(target_os = "macos"), feature = "macos-blade"), allow(unused))]
+// accela patch: the Windows part no longer needs a Windows host (see ACCELA_PATCH.md).
 
 //TODO: consider generating shader code for WGSL
 //TODO: deprecate "runtime-shaders" and "macos-blade"
@@ -9,6 +10,7 @@ use std::env;
 fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+    println!("cargo::rustc-check-cfg=cfg(gpui_precompiled_shaders)");
 
     #[cfg(any(
         not(any(target_os = "macos", target_os = "windows")),
@@ -21,10 +23,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             macos::build();
         }
-        Ok("windows") => {
-            #[cfg(target_os = "windows")]
-            windows::build();
-        }
+        Ok("windows") => windows::build(),
         _ => (),
     };
 }
@@ -245,7 +244,6 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "windows")]
 mod windows {
     use std::{
         fs,
@@ -255,16 +253,32 @@ mod windows {
     };
 
     pub(super) fn build() {
-        // Compile HLSL shaders
-        #[cfg(not(debug_assertions))]
-        compile_shaders();
+        // accela patch: release builds embed bytecode when fxc.exe is there and otherwise
+        // (cross builds, no Windows SDK) compile the embedded HLSL at startup, like debug
+        // builds always do.
+        for source in ["shaders", "color_text_raster", "alpha_correction"] {
+            println!("cargo:rerun-if-changed=src/platform/windows/{source}.hlsl");
+        }
+        println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
+        if cfg!(windows) && !cfg!(debug_assertions) {
+            match find_fxc_compiler() {
+                Some(fxc_path) => {
+                    compile_shaders(&fxc_path);
+                    println!("cargo::rustc-cfg=gpui_precompiled_shaders");
+                }
+                None => println!(
+                    "cargo::warning=fxc.exe not found: shaders will be compiled at startup"
+                ),
+            }
+        }
 
-        // Embed the Windows manifest and resource file
-        #[cfg(feature = "windows-manifest")]
+        // Embed the Windows manifest and resource file. accela patch: embed-resource is only a
+        // dependency on Windows hosts; a cross build leaves the manifest to the application.
+        #[cfg(all(target_os = "windows", feature = "windows-manifest"))]
         embed_resource();
     }
 
-    #[cfg(feature = "windows-manifest")]
+    #[cfg(all(target_os = "windows", feature = "windows-manifest"))]
     fn embed_resource() {
         let manifest = std::path::Path::new("resources/windows/gpui.manifest.xml");
         let rc_file = std::path::Path::new("resources/windows/gpui.rc");
@@ -275,16 +289,10 @@ mod windows {
             .unwrap();
     }
 
-    /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn compile_shaders() {
+    fn compile_shaders(fxc_path: &str) {
         let shader_path = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
             .join("src/platform/windows/shaders.hlsl");
         let out_dir = std::env::var("OUT_DIR").unwrap();
-
-        println!("cargo:rerun-if-changed={}", shader_path.display());
-
-        // Check if fxc.exe is available
-        let fxc_path = find_fxc_compiler();
 
         // Define all modules
         let modules = [
@@ -306,7 +314,7 @@ mod windows {
             compile_shader_for_module(
                 module,
                 &out_dir,
-                &fxc_path,
+                fxc_path,
                 shader_path.to_str().unwrap(),
                 &rust_binding_path,
             );
@@ -318,7 +326,7 @@ mod windows {
             compile_shader_for_module(
                 "emoji_rasterization",
                 &out_dir,
-                &fxc_path,
+                fxc_path,
                 shader_path.to_str().unwrap(),
                 &rust_binding_path,
             );
@@ -326,12 +334,12 @@ mod windows {
     }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn find_fxc_compiler() -> String {
+    fn find_fxc_compiler() -> Option<String> {
         // Check environment variable
         if let Ok(path) = std::env::var("GPUI_FXC_PATH")
             && Path::new(&path).exists()
         {
-            return path;
+            return Some(path);
         }
 
         // Try to find in PATH
@@ -340,20 +348,19 @@ mod windows {
             .arg("fxc.exe")
             .output()
             && output.status.success()
+            && let Some(path) = String::from_utf8_lossy(&output.stdout).lines().next()
         {
-            let path = String::from_utf8_lossy(&output.stdout);
-            return path.trim().to_string();
+            return Some(path.trim().to_string());
         }
 
-        // Check the default path
-        if Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe")
-            .exists()
-        {
-            return r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
-                .to_string();
-        }
-
-        panic!("Failed to find fxc.exe");
+        // accela patch: any installed Windows 10/11 SDK will do, newest first.
+        let mut sdks: Vec<PathBuf> = fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin")
+            .ok()?
+            .filter_map(|entry| Some(entry.ok()?.path().join(r"x64\fxc.exe")))
+            .filter(|path| path.exists())
+            .collect();
+        sdks.sort();
+        sdks.pop()?.into_os_string().into_string().ok()
     }
 
     fn compile_shader_for_module(

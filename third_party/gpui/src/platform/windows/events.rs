@@ -94,13 +94,17 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYDOWN => self.handle_syskeydown_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(handle, wparam, lparam),
-            WM_SYSCOMMAND => self.handle_system_command(wparam),
+            WM_SYSCOMMAND => self.handle_system_command(wparam, lparam),
             WM_KEYDOWN => self.handle_keydown_msg(handle, wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(handle, wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
+            // Only Alt+Space gets here (see handle_syskeydown_msg) and only it means something
+            // without a menu bar; anything else would beep.
+            WM_SYSCHAR if wparam.0 != VK_SPACE.0 as usize => Some(0),
             WM_DEADCHAR => self.handle_dead_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -173,7 +177,10 @@ impl WindowsWindowInner {
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            lock.restore_from_minimized = lock.callbacks.request_frame.take();
+            // accela patch: a second minimize message must not drop the saved callback.
+            if let Some(request_frame) = lock.callbacks.request_frame.take() {
+                lock.restore_from_minimized = Some(request_frame);
+            }
             return Some(0);
         }
 
@@ -185,6 +192,7 @@ impl WindowsWindowInner {
         let mut should_resize_renderer = false;
         if lock.restore_from_minimized.is_some() {
             lock.callbacks.request_frame = lock.restore_from_minimized.take();
+            self.frame_pacer.request(self.hwnd);
         } else {
             should_resize_renderer = true;
         }
@@ -201,11 +209,11 @@ impl WindowsWindowInner {
         should_resize_renderer: bool,
     ) {
         let new_logical_size = device_size.to_pixels(scale_factor);
-        let mut lock = self.state.borrow_mut();
-        lock.logical_size = new_logical_size;
+        self.state.borrow_mut().logical_size = new_logical_size;
         if should_resize_renderer {
-            lock.renderer.resize(device_size).log_err();
+            self.resize_drawable(device_size);
         }
+        let mut lock = self.state.borrow_mut();
         if let Some(mut callback) = lock.callbacks.resize.take() {
             drop(lock);
             callback(new_logical_size, scale_factor);
@@ -235,7 +243,28 @@ impl WindowsWindowInner {
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
+        self.report_modifiers();
         None
+    }
+
+    /// accela patch: a modal loop (the menu opened by Alt+Space) keeps the keys that are released
+    /// meanwhile for itself, and the application would think that Alt is still down.
+    fn report_modifiers(&self) {
+        let modifiers = current_modifiers();
+        let mut lock = self.state.borrow_mut();
+        let last_reported = lock.last_reported_modifiers.unwrap_or_default();
+        if last_reported == modifiers {
+            return;
+        }
+        lock.last_reported_modifiers = Some(modifiers);
+        if let Some(mut func) = lock.callbacks.input.take() {
+            drop(lock);
+            func(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                modifiers,
+                capslock: current_capslock(),
+            }));
+            self.state.borrow_mut().callbacks.input = Some(func);
+        }
     }
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
@@ -328,6 +357,30 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // accela patch: a terminal has a use for every Alt+key, so the few that every Windows
+        // user expects to work don't get to the application at all.
+        match (VIRTUAL_KEY(wparam.loword()), current_modifiers()) {
+            // Close the window and open its system menu: DefWindowProcW's job, the menu once it
+            // sees the WM_SYSCHAR.
+            (VK_F4 | VK_SPACE, modifiers) if modifiers == Modifiers::alt() => {
+                translate_message(handle, WM_SYSKEYDOWN, wparam, lparam);
+                return None;
+            }
+            // Alt+0227 on the keypad: the character arrives as WM_CHAR when Alt is released.
+            (VIRTUAL_KEY(key), modifiers)
+                if (VK_NUMPAD0.0..=VK_NUMPAD9.0).contains(&key)
+                    && modifiers == Modifiers::alt() =>
+            {
+                translate_message(handle, WM_SYSKEYDOWN, wparam, lparam);
+                return Some(0);
+            }
+            (VK_PROCESSKEY, _) => {
+                translate_message(handle, WM_SYSKEYDOWN, wparam, lparam);
+                return Some(0);
+            }
+            _ => {}
+        }
+
         let mut lock = self.state.borrow_mut();
         let input = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
             PlatformInput::KeyDown(KeyDownEvent {
@@ -339,37 +392,47 @@ impl WindowsWindowInner {
         drop(lock);
 
         let handled = !func(input).propagate;
+        self.state.borrow_mut().callbacks.input = Some(func);
 
-        let mut lock = self.state.borrow_mut();
-        lock.callbacks.input = Some(func);
-
-        if handled {
-            lock.system_key_handled = true;
-            Some(0)
-        } else {
-            // we need to call `DefWindowProcW`, or we will lose the system-wide `Alt+F4`, `Alt+{other keys}`
-            // shortcuts.
-            None
-        }
+        // we need to call `DefWindowProcW`, or we will lose the system-wide `Alt+{other keys}`
+        // shortcuts.
+        if handled { Some(0) } else { None }
     }
 
     fn handle_syskeyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if VIRTUAL_KEY(wparam.loword()) == VK_MENU {
+            // The end of an Alt+keypad code.
+            translate_message(handle, WM_SYSKEYUP, wparam, lparam);
+        }
         let mut lock = self.state.borrow_mut();
         let input = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
-        })?;
-        let mut func = lock.callbacks.input.take()?;
-        drop(lock);
-        func(input);
-        self.state.borrow_mut().callbacks.input = Some(func);
+        });
+        if let Some(input) = input
+            && let Some(mut func) = lock.callbacks.input.take()
+        {
+            drop(lock);
+            func(input);
+            self.state.borrow_mut().callbacks.input = Some(func);
+        }
 
         // Always return 0 to indicate that the message was handled, so we could properly handle `ModifiersChanged` event.
+        // accela patch: really always. DefWindowProcW answers a lone Alt or F10 by entering menu
+        // mode, which eats the next key.
         Some(0)
     }
 
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     fn handle_keydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // accela patch: the IME (VK_PROCESSKEY) or an injected character (VK_PACKET: emoji panel,
+        // text expanders). Upstream also reported the key behind VK_PROCESSKEY, and the
+        // application typed it on top of what the IME was composing.
+        if matches!(VIRTUAL_KEY(wparam.loword()), VK_PROCESSKEY | VK_PACKET) {
+            translate_message(handle, WM_KEYDOWN, wparam, lparam);
+            return Some(0);
+        }
+
         let mut lock = self.state.borrow_mut();
         let Some(input) = handle_key_event(handle, wparam, lparam, &mut lock, |keystroke| {
             PlatformInput::KeyDown(KeyDownEvent {
@@ -385,8 +448,16 @@ impl WindowsWindowInner {
             .with_input_handler(|input_handler| input_handler.marked_text_range())
             .flatten()
             .is_some();
-        if is_composing {
-            translate_message(handle, wparam, lparam);
+        // accela patch: a dead key is pending (keys that an IME takes never get here). Keys that
+        // don't type, like the arrows, used to be swallowed; now they act as usual. Those that
+        // type a control character come back through `handle_char_msg`, after the accent.
+        self.state.borrow_mut().composing_key = None;
+        if is_composing
+            && let PlatformInput::KeyDown(event) = &input
+            && completes_dead_key(&event.keystroke)
+        {
+            self.state.borrow_mut().composing_key = Some(input);
+            translate_message(handle, WM_KEYDOWN, wparam, lparam);
             return Some(0);
         }
 
@@ -401,7 +472,7 @@ impl WindowsWindowInner {
         if handled {
             Some(0)
         } else {
-            translate_message(handle, wparam, lparam);
+            translate_message(handle, WM_KEYDOWN, wparam, lparam);
             Some(1)
         }
     }
@@ -426,6 +497,17 @@ impl WindowsWindowInner {
     }
 
     fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
+        if char::from_u32(wparam.0 as u32).is_some_and(char::is_control) {
+            let mut lock = self.state.borrow_mut();
+            if let Some(input) = lock.composing_key.take()
+                && let Some(mut func) = lock.callbacks.input.take()
+            {
+                drop(lock);
+                func(input);
+                self.state.borrow_mut().callbacks.input = Some(func);
+            }
+            return Some(0);
+        }
         let input = self.parse_char_message(wparam)?;
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
@@ -671,6 +753,15 @@ impl WindowsWindowInner {
             })?;
             Some(0)
         } else {
+            // accela patch: the result first. A Korean IME sends the finished syllable and the
+            // beginning of the next one together; the other way around the new one got lost.
+            let has_result = lparam & GCS_RESULTSTR.0 > 0;
+            if has_result {
+                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
+                self.with_input_handler(|input_handler| {
+                    input_handler.replace_text_in_range(None, &comp_result);
+                })?;
+            }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
                 let caret_pos =
@@ -682,17 +773,24 @@ impl WindowsWindowInner {
                     input_handler.replace_and_mark_text_in_range(None, &comp_string, caret_pos);
                 })?;
             }
-            if lparam & GCS_RESULTSTR.0 > 0 {
-                let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
-                self.with_input_handler(|input_handler| {
-                    input_handler.replace_text_in_range(None, &comp_result);
-                })?;
+            if has_result {
                 return Some(0);
             }
 
             // currently, we don't care other stuff
             None
         }
+    }
+
+    /// accela patch: a composition may end without a final WM_IME_COMPOSITION (canceled by the
+    /// IME, or by switching keyboards), which left its text on screen.
+    fn handle_ime_end_composition(&self) -> Option<isize> {
+        self.with_input_handler(|input_handler| {
+            if input_handler.marked_text_range().is_some() {
+                input_handler.replace_and_mark_text_in_range(None, "", None);
+            }
+        });
+        None
     }
 
     /// SEE: https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize
@@ -748,6 +846,8 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        // accela patch: modifiers may have changed while another window had the keyboard.
+        self.state.borrow_mut().last_reported_modifiers = None;
         let this = self.clone();
         self.executor
             .spawn(async move {
@@ -866,11 +966,21 @@ impl WindowsWindowInner {
 
         let mut lock = self.state.borrow_mut();
         if let Some(mut callback) = lock.callbacks.hit_test_window_control.take() {
+            let scale_factor = lock.scale_factor;
             drop(lock);
-            let area = callback();
+            let mut point = POINT {
+                x: lparam.signed_loword().into(),
+                y: lparam.signed_hiword().into(),
+            };
+            unsafe { ScreenToClient(handle, &mut point).ok().log_err() };
+            let area = callback(logical_point(point.x as f32, point.y as f32, scale_factor));
             self.state.borrow_mut().callbacks.hit_test_window_control = Some(callback);
             if let Some(area) = area {
                 return match area {
+                    // accela patch: a title bar reaches the top edge, which resizes.
+                    WindowControlArea::Drag if self.is_on_top_border(handle, lparam) => {
+                        Some(HTTOP as _)
+                    }
                     WindowControlArea::Drag => Some(HTCAPTION as _),
                     WindowControlArea::Close => Some(HTCLOSE as _),
                     WindowControlArea::Max => Some(HTMAXBUTTON as _),
@@ -903,8 +1013,24 @@ impl WindowsWindowInner {
             return Some(hit.0);
         }
 
-        if self.state.borrow().is_fullscreen() {
-            return Some(HTCLIENT as _);
+        if self.is_on_top_border(handle, lparam) {
+            return Some(HTTOP as _);
+        }
+
+        Some(HTCLIENT as _)
+    }
+
+    /// The other borders are outside of the client area; this one is inside when gpui (and not
+    /// the system) draws the title bar.
+    fn is_on_top_border(&self, handle: HWND, lparam: LPARAM) -> bool {
+        let state = self.state.borrow();
+        if !self.hide_title_bar || state.is_fullscreen() || state.is_maximized() {
+            return false;
+        }
+        drop(state);
+        let style = WINDOW_STYLE(unsafe { get_window_long(handle, GWL_STYLE) } as u32);
+        if !style.contains(WS_THICKFRAME) {
+            return false;
         }
 
         let dpi = unsafe { GetDpiForWindow(handle) };
@@ -915,11 +1041,7 @@ impl WindowsWindowInner {
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
-        if !self.state.borrow().is_maximized() && cursor_point.y >= 0 && cursor_point.y <= frame_y {
-            return Some(HTTOP as _);
-        }
-
-        Some(HTCLIENT as _)
+        cursor_point.y >= 0 && cursor_point.y <= frame_y
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -937,7 +1059,8 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            pressed_button: None,
+            // accela patch: upstream ended drags that crossed the title bar.
+            pressed_button: is_virtual_key_pressed(VK_LBUTTON).then_some(MouseButton::Left),
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
@@ -972,8 +1095,10 @@ impl WindowsWindowInner {
                 click_count,
                 first_mouse: false,
             });
-            let result = func(input);
-            let handled = !result.propagate || result.default_prevented;
+            // accela patch: not `default_prevented`. Every click inside of an element with
+            // `track_focus` sets that, so a window with a focusable root couldn't be moved nor
+            // closed. Stop the propagation to handle a click on a control area.
+            let handled = !func(input).propagate;
             self.state.borrow_mut().callbacks.input = Some(func);
 
             if handled {
@@ -1127,13 +1252,11 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_system_command(&self, wparam: WPARAM) -> Option<isize> {
-        if wparam.0 == SC_KEYMENU as usize {
-            let mut lock = self.state.borrow_mut();
-            if lock.system_key_handled {
-                lock.system_key_handled = false;
-                return Some(0);
-            }
+    fn handle_system_command(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // accela patch: there is no menu bar to activate, only the system menu (Alt+Space). The
+        // low four bits are used by the system.
+        if wparam.0 & 0xFFF0 == SC_KEYMENU as usize && lparam.0 != VK_SPACE.0 as isize {
+            return Some(0);
         }
         None
     }
@@ -1185,22 +1308,35 @@ impl WindowsWindowInner {
     }
 
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let mut lock = self.state.borrow_mut();
         let devices = lparam.0 as *const DirectXDevices;
         let devices = unsafe { &*devices };
-        lock.renderer.handle_device_lost(&devices);
+        self.recover_from_device_lost(devices);
         Some(0)
     }
 
     #[inline]
     fn draw_window(&self, handle: HWND, force_render: bool) -> Option<isize> {
-        let mut request_frame = self.state.borrow_mut().callbacks.request_frame.take()?;
+        // accela patch: validate first. A frame asked for while drawing (every step of an
+        // animation) invalidates the window again, possibly before drawing is over, and must
+        // survive it; with a vblank loop behind it upstream didn't have to care.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        let mut lock = self.state.borrow_mut();
+        let force_render = force_render | lock.missed_frame.take().unwrap_or(false);
+        let Some(mut request_frame) = lock.callbacks.request_frame.take() else {
+            // Minimized, or re-entered while drawing: catch up afterwards.
+            lock.missed_frame = Some(force_render);
+            return Some(0);
+        };
+        drop(lock);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
         });
-        self.state.borrow_mut().callbacks.request_frame = Some(request_frame);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        let mut lock = self.state.borrow_mut();
+        lock.callbacks.request_frame = Some(request_frame);
+        if lock.missed_frame.is_some() {
+            self.frame_pacer.request(handle);
+        }
         Some(0)
     }
 
@@ -1237,9 +1373,9 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        let mut lock = self.state.borrow_mut();
-        if !lock.hovered {
-            lock.hovered = true;
+        let was_hovered = std::mem::replace(&mut self.state.borrow_mut().hovered, true);
+        if !was_hovered {
+            // accela patch: not with `state` borrowed, this sends WM_NCHITTEST under Wine.
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1249,6 +1385,7 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+            let mut lock = self.state.borrow_mut();
             if let Some(mut callback) = lock.callbacks.hovered_status_change.take() {
                 drop(lock);
                 callback(true);
@@ -1282,10 +1419,10 @@ impl WindowsWindowInner {
 }
 
 #[inline]
-fn translate_message(handle: HWND, wparam: WPARAM, lparam: LPARAM) {
+fn translate_message(handle: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
     let msg = MSG {
         hwnd: handle,
-        message: WM_KEYDOWN,
+        message,
         wParam: wparam,
         lParam: lparam,
         // It seems like leaving the following two parameters empty doesn't break key events, they still work as expected.
@@ -1323,10 +1460,7 @@ where
                 capslock: current_capslock(),
             }))
         }
-        VK_PACKET => {
-            translate_message(handle, wparam, lparam);
-            None
-        }
+        VK_PACKET => None,
         VK_CAPITAL => {
             let capslock = current_capslock();
             if state
@@ -1353,9 +1487,32 @@ where
     }
 }
 
-fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
+fn parse_immutable(vkey: VIRTUAL_KEY, extended: bool) -> Option<String> {
     Some(
         match vkey {
+            // accela patch: keypad keys have names of their own, the same as on Linux.
+            VK_RETURN if extended => "kp_enter",
+            VK_NUMPAD0 => "kp_0",
+            VK_NUMPAD1 => "kp_1",
+            VK_NUMPAD2 => "kp_2",
+            VK_NUMPAD3 => "kp_3",
+            VK_NUMPAD4 => "kp_4",
+            VK_NUMPAD5 => "kp_5",
+            VK_NUMPAD6 => "kp_6",
+            VK_NUMPAD7 => "kp_7",
+            VK_NUMPAD8 => "kp_8",
+            VK_NUMPAD9 => "kp_9",
+            VK_ADD => "add",
+            VK_SUBTRACT => "subtract",
+            VK_MULTIPLY => "multiply",
+            VK_DIVIDE => "divide",
+            VK_DECIMAL => "decimal",
+            // The second one is the thousands separator of Brazilian keyboards.
+            VK_SEPARATOR | VK_ABNT_C2 => "separator",
+            // The 5 without Num Lock.
+            VK_CLEAR => "begin",
+            VK_PAUSE => "pause",
+            VK_SCROLL => "scroll_lock",
             VK_SPACE => "space",
             VK_BACK => "backspace",
             VK_RETURN => "enter",
@@ -1409,23 +1566,60 @@ fn parse_normal_key(
     lparam: LPARAM,
     mut modifiers: Modifiers,
 ) -> Option<Keystroke> {
-    let mut key_char = None;
-    let key = parse_immutable(vkey).or_else(|| {
-        let scan_code = lparam.hiword() & 0xFF;
-        key_char = generate_key_char(
-            vkey,
-            scan_code as u32,
-            modifiers.control,
-            modifiers.shift,
-            modifiers.alt,
-        );
-        get_keystroke_key(vkey, scan_code as u32, &mut modifiers)
-    })?;
+    let scan_code = (lparam.hiword() & 0xFF) as u32;
+    let extended = lparam.0 & (KF_EXTENDED as isize) << 16 != 0;
+    let altgr = is_altgr_pressed();
+
+    // accela patch: `key_char` is what the key types (AltGr and Caps Lock included), so that a
+    // terminal can send it without waiting for WM_CHAR.
+    let pressed = Modifiers {
+        control: modifiers.control || altgr,
+        alt: modifiers.alt || altgr,
+        ..modifiers
+    };
+    let typed = generate_key_char(vkey, scan_code, pressed, current_capslock().on);
+    if altgr && typed == KeyChar::None {
+        // AltGr only disappears into the character it types. Without one it is Ctrl+Alt.
+        modifiers.control = true;
+        modifiers.alt = true;
+    }
+
+    let mut key = match parse_immutable(vkey, extended) {
+        Some(key) => key,
+        None => get_keystroke_key(vkey, scan_code, &mut modifiers)?,
+    };
+    let key_char = match typed {
+        // Ctrl+Space "types" a space.
+        _ if modifiers.control && !modifiers.alt => None,
+        KeyChar::Text(text) => Some(text),
+        // Alt+` is a chord even where ` is a dead key.
+        KeyChar::Dead(accent) if modifiers.alt => (!modifiers.control).then_some(accent),
+        KeyChar::Dead(accent) => {
+            // Nothing yet: TranslateMessage will turn it into marked text. The name tells it from
+            // the key that types the accent itself.
+            key = format!("dead_{accent}");
+            None
+        }
+        KeyChar::None => None,
+    };
     Some(Keystroke {
         modifiers,
         key,
         key_char,
     })
+}
+
+/// Whether the key takes part in the composition started by a dead key: it types something, if
+/// only a control character.
+fn completes_dead_key(keystroke: &Keystroke) -> bool {
+    !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && (keystroke.key_char.is_some()
+            || keystroke.key.starts_with("dead_")
+            || matches!(
+                keystroke.key.as_str(),
+                "enter" | "kp_enter" | "tab" | "backspace" | "escape"
+            ))
 }
 
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<String> {
@@ -1460,25 +1654,18 @@ fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
 }
 
-fn keyboard_uses_altgr() -> bool {
-    use crate::platform::windows::keyboard::WindowsKeyboardLayout;
-    WindowsKeyboardLayout::new()
-        .map(|layout| layout.uses_altgr())
-        .unwrap_or(false)
+/// Only treat right Alt + left Ctrl as AltGr on keyboards that actually use it.
+fn is_altgr_pressed() -> bool {
+    is_virtual_key_pressed(VK_RMENU) && is_virtual_key_pressed(VK_LCONTROL) && layout_uses_altgr()
 }
 
 #[inline]
 pub(crate) fn current_modifiers() -> Modifiers {
-    let lmenu_pressed = is_virtual_key_pressed(VK_LMENU);
-    let rmenu_pressed = is_virtual_key_pressed(VK_RMENU);
-    let lcontrol_pressed = is_virtual_key_pressed(VK_LCONTROL);
-
-    // Only treat right Alt + left Ctrl as AltGr on keyboards that actually use it
-    let altgr = keyboard_uses_altgr() && rmenu_pressed && lcontrol_pressed;
+    let altgr = is_altgr_pressed();
 
     Modifiers {
         control: is_virtual_key_pressed(VK_CONTROL) && !altgr,
-        alt: (lmenu_pressed || rmenu_pressed) && !altgr,
+        alt: is_virtual_key_pressed(VK_MENU) && !altgr,
         shift: is_virtual_key_pressed(VK_SHIFT),
         platform: is_virtual_key_pressed(VK_LWIN) || is_virtual_key_pressed(VK_RWIN),
         function: false,

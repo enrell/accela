@@ -26,7 +26,9 @@ use crate::*;
 struct FontInfo {
     font_family: String,
     font_face: IDWriteFontFace3,
-    features: IDWriteTypography,
+    /// accela patch: `None` for the default features. An empty `IDWriteTypography` means the same
+    /// to DirectWrite, but Wine never returns from shaping text with one.
+    features: Option<IDWriteTypography>,
     fallbacks: Option<IDWriteFontFallback>,
     is_system_font: bool,
 }
@@ -330,24 +332,17 @@ impl DirectWriteState {
         }
         unsafe {
             let builder = self.components.factory.CreateFontFallbackBuilder()?;
-            let font_set = &self.system_font_collection.GetFontSet()?;
             for family_name in fallbacks.fallback_list() {
-                let Some(fonts) = font_set
-                    .GetMatchingFonts(
-                        &HSTRING::from(family_name),
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .log_err()
-                else {
-                    continue;
-                };
-                if fonts.GetFontCount() == 0 {
+                let mut fonts = matching_font_faces(
+                    &self.system_font_collection,
+                    family_name,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                );
+                let Some(font) = fonts.next() else {
                     log::error!("No matching font found for {}", family_name);
                     continue;
-                }
-                let font = fonts.GetFontFaceReference(0)?.CreateFontFace()?;
+                };
                 let mut count = 0;
                 font.GetUnicodeRanges(None, &mut count).ok();
                 if count == 0 {
@@ -379,10 +374,13 @@ impl DirectWriteState {
     unsafe fn generate_font_features(
         &self,
         font_features: &FontFeatures,
-    ) -> Result<IDWriteTypography> {
+    ) -> Result<Option<IDWriteTypography>> {
+        if font_features.tag_value_list().is_empty() {
+            return Ok(None);
+        }
         let direct_write_features = unsafe { self.components.factory.CreateTypography()? };
         apply_font_features(&direct_write_features, font_features)?;
-        Ok(direct_write_features)
+        Ok(Some(direct_write_features))
     }
 
     unsafe fn get_font_id_from_font_collection(
@@ -399,26 +397,12 @@ impl DirectWriteState {
         } else {
             &self.custom_font_collection
         };
-        let fontset = unsafe { collection.GetFontSet().log_err()? };
-        let font = unsafe {
-            fontset
-                .GetMatchingFonts(
-                    &HSTRING::from(family_name),
-                    font_weight.into(),
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    font_style.into(),
-                )
-                .log_err()?
-        };
-        let total_number = unsafe { font.GetFontCount() };
-        for index in 0..total_number {
-            let Some(font_face_ref) = (unsafe { font.GetFontFaceReference(index).log_err() })
-            else {
-                continue;
-            };
-            let Some(font_face) = (unsafe { font_face_ref.CreateFontFace().log_err() }) else {
-                continue;
-            };
+        for font_face in matching_font_faces(
+            collection,
+            family_name,
+            font_weight.into(),
+            font_style.into(),
+        ) {
             let Some(identifier) = get_font_identifier(&font_face, &self.components.locale) else {
                 continue;
             };
@@ -468,7 +452,7 @@ impl DirectWriteState {
                     &target_font.features,
                     target_font.fallbacks.as_ref(),
                 )
-                .unwrap()
+                .unwrap_or_else(|| self.any_font_id())
             } else {
                 let family = self.system_ui_font_name.clone();
                 self.find_font_id(
@@ -494,11 +478,32 @@ impl DirectWriteState {
                             target_font.fallbacks.as_ref(),
                             true,
                         )
-                        .unwrap()
+                        .unwrap_or_else(|| self.any_font_id())
                     }
                 })
             }
         }
+    }
+
+    /// accela patch: the system font may be missing too (a stripped down Windows, Wine without
+    /// fonts). Any font is better than none, and only having none is worth a panic.
+    fn any_font_id(&mut self) -> FontId {
+        let preferred = ["Segoe UI", "Arial", "Liberation Sans", "DejaVu Sans"];
+        let families = self.all_font_names();
+        preferred
+            .into_iter()
+            .chain(families.iter().map(String::as_str))
+            .find_map(|family| unsafe {
+                self.get_font_id_from_font_collection(
+                    family,
+                    FontWeight::NORMAL,
+                    FontStyle::Normal,
+                    &FontFeatures::default(),
+                    None,
+                    true,
+                )
+            })
+            .expect("no usable font is installed")
     }
 
     unsafe fn find_font_id(
@@ -599,7 +604,9 @@ impl DirectWriteState {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
                 };
-                layout.SetTypography(&font_info.features, text_range)?;
+                if let Some(features) = &font_info.features {
+                    layout.SetTypography(features, text_range)?;
+                }
                 utf16_offset += current_text_utf16_length;
 
                 layout
@@ -639,7 +646,9 @@ impl DirectWriteState {
                 text_layout.SetFontSize(font_size.0, text_range)?;
                 text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
                 text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
-                text_layout.SetTypography(&font_info.features, text_range)?;
+                if let Some(features) = &font_info.features {
+                    text_layout.SetTypography(features, text_range)?;
+                }
             }
 
             let mut runs = Vec::new();
@@ -1227,6 +1236,47 @@ impl DirectWriteState {
                 // At this point, the device loss is considered unrecoverable.
             },
         );
+    }
+}
+
+/// accela patch: the fonts of a family, best match first. Older DirectWrite implementations (Wine
+/// 9) have no font sets, but the original API finds the one that matters.
+fn matching_font_faces(
+    collection: &IDWriteFontCollection1,
+    family_name: &str,
+    weight: DWRITE_FONT_WEIGHT,
+    style: DWRITE_FONT_STYLE,
+) -> Box<dyn Iterator<Item = IDWriteFontFace3>> {
+    let family_name = HSTRING::from(family_name);
+    unsafe {
+        if let Ok(font_set) = collection.GetFontSet() {
+            let Some(fonts) = font_set
+                .GetMatchingFonts(&family_name, weight, DWRITE_FONT_STRETCH_NORMAL, style)
+                .log_err()
+            else {
+                return Box::new(std::iter::empty());
+            };
+            return Box::new((0..fonts.GetFontCount()).filter_map(move |index| {
+                let font = fonts.GetFontFaceReference(index).log_err()?;
+                font.CreateFontFace().log_err()
+            }));
+        }
+
+        let mut index = 0;
+        let mut exists = BOOL(0);
+        let find = collection.FindFamilyName(&family_name, &mut index, &mut exists);
+        if find.is_err() || !exists.as_bool() {
+            return Box::new(std::iter::empty());
+        }
+        let collection: &IDWriteFontCollection = collection;
+        let font_face = collection
+            .GetFontFamily(index)
+            .and_then(|family| {
+                family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style)
+            })
+            .and_then(|font| font.CreateFontFace()?.cast())
+            .log_err();
+        Box::new(font_face.into_iter())
     }
 }
 

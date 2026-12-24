@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    time::Instant,
 };
 
 use ::util::{ResultExt, paths::SanitizedPath};
@@ -40,6 +41,7 @@ pub(crate) struct WindowsPlatform {
     drop_target_helper: IDropTargetHelper,
     handle: HWND,
     disable_direct_composition: bool,
+    frame_pacer: Arc<FramePacer>,
 }
 
 struct WindowsPlatformInner {
@@ -135,8 +137,11 @@ impl WindowsPlatform {
             handle,
             validation_number,
         ));
+        // accela patch: fall back to a plain swap chain where DirectComposition is missing (Wine)
+        // instead of failing to open any window.
         let disable_direct_composition = std::env::var(DISABLE_DIRECT_COMPOSITION)
-            .is_ok_and(|value| value == "true" || value == "1");
+            .is_ok_and(|value| value == "true" || value == "1")
+            || !direct_composition_available(&inner.state.borrow().directx_devices);
         let background_executor = BackgroundExecutor::new(dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
@@ -158,6 +163,7 @@ impl WindowsPlatform {
             disable_direct_composition,
             windows_version,
             drop_target_helper,
+            frame_pacer: Arc::new(FramePacer::new().context("Creating the frame pacer")?),
         })
     }
 
@@ -191,6 +197,7 @@ impl WindowsPlatform {
             platform_window_handle: self.handle,
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: (*self.inner.state.borrow().directx_devices).clone(),
+            frame_pacer: self.frame_pacer.clone(),
         }
     }
 
@@ -237,33 +244,59 @@ impl WindowsPlatform {
             .map(|hwnd| hwnd.as_raw())
     }
 
+    /// accela patch: demand driven, see [`FramePacer`].
     fn begin_vsync_thread(&self) {
         let mut directx_device = (*self.inner.state.borrow().directx_devices).clone();
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(&self.text_system);
+        let frame_pacer = self.frame_pacer.clone();
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let mut last_frame = Instant::now();
+                frame_pacer.watch_device(&directx_device.device);
                 loop {
-                    vsync_provider.wait_for_vsync();
+                    let signal = frame_pacer.wait();
+                    if signal == PacerSignal::Stopped {
+                        break;
+                    }
                     if check_device_lost(&directx_device.device) {
-                        handle_gpu_device_lost(
+                        // When this fails the next frame request tries again.
+                        if handle_gpu_device_lost(
                             &mut directx_device,
                             platform_window.as_raw(),
                             validation_number,
                             &all_windows,
                             &text_system,
-                        );
+                        ) {
+                            frame_pacer.watch_device(&directx_device.device);
+                        }
+                    }
+                    if signal == PacerSignal::DeviceRemoved {
+                        continue;
+                    }
+                    // The first frame after a pause starts right away (it makes the next vblank);
+                    // the following ones are paced.
+                    if last_frame.elapsed() < vsync_provider.interval() {
+                        vsync_provider.wait_for_vsync(last_frame);
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    for hwnd in all_windows.read().iter() {
-                        unsafe {
-                            let _ = RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
+                    last_frame = Instant::now();
+                    // Taken after the wait, so everything asked for meanwhile is in this frame.
+                    let requests = frame_pacer.take_requests();
+                    let all_windows = all_windows.read();
+                    for hwnd in requests {
+                        // The window may be gone by now, and its handle reused by someone else.
+                        if all_windows.iter().any(|w| w.as_raw() == hwnd.as_raw()) {
+                            unsafe {
+                                let _ =
+                                    RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE);
+                            }
                         }
                     }
                 }
@@ -315,6 +348,7 @@ impl Platform for WindowsPlatform {
                 DispatchMessageW(&msg);
             }
         }
+        self.frame_pacer.stop();
 
         if let Some(ref mut callback) = self.inner.state.borrow_mut().callbacks.quit {
             callback();
@@ -826,6 +860,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform_window_handle: HWND,
     pub(crate) disable_direct_composition: bool,
     pub(crate) directx_devices: DirectXDevices,
+    pub(crate) frame_pacer: Arc<FramePacer>,
 }
 
 struct PlatformWindowCreateContext {
@@ -1030,30 +1065,36 @@ fn check_device_lost(device: &ID3D11Device) -> bool {
     }
 }
 
+/// Returns whether there is a working device again.
 fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
     validation_number: usize,
     all_windows: &std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
     text_system: &std::sync::Weak<DirectWriteTextSystem>,
-) {
+) -> bool {
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
     // If we don't wait, the final drawing result will be blank.
     std::thread::sleep(std::time::Duration::from_millis(350));
 
+    let mut recovered = false;
     try_to_recover_from_device_lost(
         || {
             DirectXDevices::new()
                 .context("Failed to recreate new DirectX devices after device lost")
         },
-        |new_devices| *directx_devices = new_devices,
+        |new_devices| {
+            *directx_devices = new_devices;
+            recovered = true;
+        },
         || {
             log::error!("Failed to recover DirectX devices after multiple attempts.");
-            // Do something here?
-            // At this point, the device loss is considered unrecoverable.
-            // std::process::exit(1);
         },
     );
+    // accela patch: upstream went on and told every window to use the device that was just lost.
+    if !recovered {
+        return false;
+    }
     log::info!("DirectX devices successfully recreated.");
 
     unsafe {
@@ -1069,7 +1110,10 @@ fn handle_gpu_device_lost(
         text_system.handle_gpu_lost(&directx_devices);
     }
     if let Some(all_windows) = all_windows.upgrade() {
-        for window in all_windows.read().iter() {
+        // accela patch: SendMessageW waits for the main thread, which may be waiting for this
+        // very lock to add or remove a window. Don't hold it.
+        let windows: SmallVec<[SafeHwnd; 4]> = all_windows.read().iter().copied().collect();
+        for window in windows.iter() {
             unsafe {
                 SendMessageW(
                     window.as_raw(),
@@ -1080,7 +1124,7 @@ fn handle_gpu_device_lost(
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
-        for window in all_windows.read().iter() {
+        for window in windows.iter() {
             unsafe {
                 SendMessageW(
                     window.as_raw(),
@@ -1091,6 +1135,7 @@ fn handle_gpu_device_lost(
             }
         }
     }
+    true
 }
 
 const PLATFORM_WINDOW_CLASS_NAME: PCWSTR = w!("Zed::PlatformWindow");

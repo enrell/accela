@@ -20,8 +20,9 @@ use windows::{
 };
 
 use crate::{
-    platform::windows::directx_renderer::shader_resources::{
-        RawShaderBytes, ShaderModule, ShaderTarget,
+    platform::windows::{
+        directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, ShaderTarget},
+        portable_shaders::{INSTANCE_TEXTURE_WIDTH, VERTICES_PER_INSTANCE},
     },
     *,
 };
@@ -44,6 +45,10 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    disable_direct_composition: bool,
+    /// accela patch: the device is gone and so are `devices` and `resources` (dropped by hand).
+    /// Set until a recovery succeeds; nothing may touch the GPU meanwhile.
+    device_lost: bool,
     font_info: &'static FontInfo,
 }
 
@@ -60,7 +65,8 @@ pub(crate) struct DirectXRendererDevices {
 struct DirectXResources {
     // Direct3D rendering objects
     swap_chain: IDXGISwapChain1,
-    render_target: ManuallyDrop<ID3D11Texture2D>,
+    /// accela patch: `None` after a failed resize, where upstream panicked on the next frame. It
+    /// also keeps the back buffer alive, so upstream's `render_target` (dropped by hand) is gone.
     render_target_view: [Option<ID3D11RenderTargetView>; 1],
 
     // Path intermediate textures (with MSAA)
@@ -163,6 +169,8 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            disable_direct_composition,
+            device_lost: false,
             font_info: Self::get_font_info(),
         })
     }
@@ -224,26 +232,30 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
+        // accela patch: this runs again after a failed attempt. Upstream then dropped `resources`
+        // and `devices` a second time and forgot that it had been using DirectComposition.
+        let disable_direct_composition = self.disable_direct_composition;
+        if !self.device_lost {
+            self.device_lost = true;
+            unsafe {
+                #[cfg(debug_assertions)]
+                report_live_objects(&self.devices.device)
+                    .context("Failed to report live objects after device lost")
+                    .log_err();
 
-        unsafe {
-            #[cfg(debug_assertions)]
-            report_live_objects(&self.devices.device)
-                .context("Failed to report live objects after device lost")
-                .log_err();
+                self.devices.device_context.OMSetRenderTargets(None, None);
+                ManuallyDrop::drop(&mut self.resources);
+                self.devices.device_context.ClearState();
+                self.devices.device_context.Flush();
 
-            ManuallyDrop::drop(&mut self.resources);
-            self.devices.device_context.OMSetRenderTargets(None, None);
-            self.devices.device_context.ClearState();
-            self.devices.device_context.Flush();
+                #[cfg(debug_assertions)]
+                report_live_objects(&self.devices.device)
+                    .context("Failed to report live objects after device lost")
+                    .log_err();
 
-            #[cfg(debug_assertions)]
-            report_live_objects(&self.devices.device)
-                .context("Failed to report live objects after device lost")
-                .log_err();
-
-            drop(self.direct_composition.take());
-            ManuallyDrop::drop(&mut self.devices);
+                drop(self.direct_composition.take());
+                ManuallyDrop::drop(&mut self.devices);
+            }
         }
 
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
@@ -274,6 +286,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.device_lost = false;
 
         unsafe {
             self.devices
@@ -284,6 +297,15 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn draw(&mut self, scene: &Scene) -> Result<()> {
+        if self.device_lost {
+            return Ok(());
+        }
+        if self.resources.render_target_view[0].is_none() {
+            self.resize(size(
+                DevicePixels(self.resources.width as i32),
+                DevicePixels(self.resources.height as i32),
+            ))?;
+        }
         self.pre_draw()?;
         for batch in scene.batches() {
             match batch {
@@ -318,16 +340,22 @@ impl DirectXRenderer {
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if self.resources.width == width && self.resources.height == height {
+        if self.resources.width == width
+            && self.resources.height == height
+            && self.resources.render_target_view[0].is_some()
+        {
             return Ok(());
         }
         self.resources.width = width;
         self.resources.height = height;
+        if self.device_lost {
+            // The new swap chain will be created with this size.
+            return Ok(());
+        }
 
         // Clear the render target before resizing
         unsafe { self.devices.device_context.OMSetRenderTargets(None, None) };
-        unsafe { ManuallyDrop::drop(&mut self.resources.render_target) };
-        drop(self.resources.render_target_view[0].take().unwrap());
+        drop(self.resources.render_target_view[0].take());
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -577,11 +605,10 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
+        anyhow::ensure!(!self.device_lost, "the GPU device is lost");
         let desc = unsafe { self.devices.adapter.GetDesc1() }?;
         let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-        let device_name = String::from_utf16_lossy(&desc.Description)
-            .trim_matches(char::from(0))
-            .to_string();
+        let device_name = adapter_name(&desc);
         let driver_name = match desc.VendorId {
             0x10DE => "NVIDIA Corporation".to_string(),
             0x1002 => "AMD Corporation".to_string(),
@@ -672,7 +699,6 @@ impl DirectXResources {
         };
 
         let (
-            render_target,
             render_target_view,
             path_intermediate_texture,
             path_intermediate_srv,
@@ -684,7 +710,6 @@ impl DirectXResources {
 
         Ok(ManuallyDrop::new(Self {
             swap_chain,
-            render_target,
             render_target_view,
             path_intermediate_texture,
             path_intermediate_msaa_texture,
@@ -704,7 +729,6 @@ impl DirectXResources {
         height: u32,
     ) -> Result<()> {
         let (
-            render_target,
             render_target_view,
             path_intermediate_texture,
             path_intermediate_srv,
@@ -712,7 +736,6 @@ impl DirectXResources {
             path_intermediate_msaa_view,
             viewport,
         ) = create_resources(devices, &self.swap_chain, width, height)?;
-        self.render_target = render_target;
         self.render_target_view = render_target_view;
         self.path_intermediate_texture = path_intermediate_texture;
         self.path_intermediate_msaa_texture = path_intermediate_msaa_texture;
@@ -863,7 +886,7 @@ struct PipelineState<T> {
     label: &'static str,
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
-    buffer: ID3D11Buffer,
+    buffer: InstanceBuffer,
     buffer_size: usize,
     view: [Option<ID3D11ShaderResourceView>; 1],
     blend_state: ID3D11BlendState,
@@ -886,8 +909,8 @@ impl<T> PipelineState<T> {
             let raw_shader = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
             create_fragment_shader(device, raw_shader.as_bytes())?
         };
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
-        let view = create_buffer_view(device, &buffer)?;
+        let buffer = InstanceBuffer::new(device, std::mem::size_of::<T>(), buffer_size)?;
+        let view = buffer.create_view(device)?;
 
         Ok(PipelineState {
             label,
@@ -915,13 +938,13 @@ impl<T> PipelineState<T> {
                 self.buffer_size,
                 new_buffer_size
             );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_buffer_size)?;
-            let view = create_buffer_view(device, &buffer)?;
+            let buffer = InstanceBuffer::new(device, std::mem::size_of::<T>(), new_buffer_size)?;
+            let view = buffer.create_view(device)?;
             self.buffer = buffer;
             self.view = view;
             self.buffer_size = new_buffer_size;
         }
-        update_buffer(device_context, &self.buffer, data)
+        self.buffer.update(device_context, data)
     }
 
     fn draw(
@@ -933,6 +956,9 @@ impl<T> PipelineState<T> {
         vertex_count: u32,
         instance_count: u32,
     ) -> Result<()> {
+        let (topology, vertex_count, instance_count) =
+            self.buffer
+                .draw_call(topology, vertex_count, instance_count);
         set_pipeline_state(
             device_context,
             &self.view,
@@ -958,10 +984,13 @@ impl<T> PipelineState<T> {
         sampler: &[Option<ID3D11SamplerState>],
         instance_count: u32,
     ) -> Result<()> {
+        let (topology, vertex_count, instance_count) =
+            self.buffer
+                .draw_call(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 4, instance_count);
         set_pipeline_state(
             device_context,
             &self.view,
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            topology,
             viewport,
             &self.vertex,
             &self.fragment,
@@ -973,9 +1002,107 @@ impl<T> PipelineState<T> {
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
 
-            device_context.DrawInstanced(4, instance_count, 0, 0);
+            device_context.DrawInstanced(vertex_count, instance_count, 0, 0);
         }
         Ok(())
+    }
+}
+
+/// accela patch: what the vertex and fragment shaders read their instances from. A structured
+/// buffer, unless the shaders are the portable ones, which use a texture.
+enum InstanceBuffer {
+    Structured(ID3D11Buffer),
+    Texture(ID3D11Texture2D),
+}
+
+const INSTANCE_TEXEL_SIZE: usize = std::mem::size_of::<[u32; 4]>();
+
+impl InstanceBuffer {
+    fn new(device: &ID3D11Device, element_size: usize, count: usize) -> Result<Self> {
+        if !shader_resources::instances_in_texture() {
+            return create_buffer(device, element_size, count).map(Self::Structured);
+        }
+        let texels = element_size.div_ceil(INSTANCE_TEXEL_SIZE) * count;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: INSTANCE_TEXTURE_WIDTH as u32,
+            Height: texels.div_ceil(INSTANCE_TEXTURE_WIDTH) as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R32G32B32A32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }?;
+        Ok(Self::Texture(texture.unwrap()))
+    }
+
+    fn create_view(&self, device: &ID3D11Device) -> Result<[Option<ID3D11ShaderResourceView>; 1]> {
+        let mut view = None;
+        match self {
+            Self::Structured(buffer) => return create_buffer_view(device, buffer),
+            Self::Texture(texture) => {
+                unsafe { device.CreateShaderResourceView(texture, None, Some(&mut view)) }?
+            }
+        }
+        Ok([view])
+    }
+
+    fn update<T>(&self, device_context: &ID3D11DeviceContext, data: &[T]) -> Result<()> {
+        let texture = match self {
+            Self::Structured(buffer) => return update_buffer(device_context, buffer, data),
+            Self::Texture(texture) => texture,
+        };
+        let element_size = std::mem::size_of::<T>();
+        let texels_per_element = element_size.div_ceil(INSTANCE_TEXEL_SIZE);
+        // An element may continue in the next row, so go through a tightly packed copy.
+        let stride = texels_per_element * INSTANCE_TEXEL_SIZE;
+        let mut packed = vec![0u8; stride * data.len()];
+        for (element, slot) in data.iter().zip(packed.chunks_exact_mut(stride)) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    element as *const T as *const u8,
+                    slot.as_mut_ptr(),
+                    element_size,
+                );
+            }
+        }
+        unsafe {
+            let mut dest = std::mem::zeroed::<D3D11_MAPPED_SUBRESOURCE>();
+            device_context.Map(texture, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut dest))?;
+            let rows = packed.chunks(INSTANCE_TEXTURE_WIDTH * INSTANCE_TEXEL_SIZE);
+            for (index, row) in rows.enumerate() {
+                std::ptr::copy_nonoverlapping(
+                    row.as_ptr(),
+                    (dest.pData as *mut u8).add(index * dest.RowPitch as usize),
+                    row.len(),
+                );
+            }
+            device_context.Unmap(texture, 0);
+        }
+        Ok(())
+    }
+
+    fn draw_call(
+        &self,
+        topology: D3D_PRIMITIVE_TOPOLOGY,
+        vertex_count: u32,
+        instance_count: u32,
+    ) -> (D3D_PRIMITIVE_TOPOLOGY, u32, u32) {
+        match self {
+            Self::Texture(_) if topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP => (
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                VERTICES_PER_INSTANCE * instance_count,
+                1,
+            ),
+            _ => (topology, vertex_count, instance_count),
+        }
     }
 }
 
@@ -996,19 +1123,14 @@ struct PathSprite {
 
 impl Drop for DirectXRenderer {
     fn drop(&mut self) {
+        if self.device_lost {
+            return;
+        }
         #[cfg(debug_assertions)]
         report_live_objects(&self.devices.device).ok();
         unsafe {
             ManuallyDrop::drop(&mut self.devices);
             ManuallyDrop::drop(&mut self.resources);
-        }
-    }
-}
-
-impl Drop for DirectXResources {
-    fn drop(&mut self) {
-        unsafe {
-            ManuallyDrop::drop(&mut self.render_target);
         }
     }
 }
@@ -1082,7 +1204,6 @@ fn create_resources(
     width: u32,
     height: u32,
 ) -> Result<(
-    ManuallyDrop<ID3D11Texture2D>,
     [Option<ID3D11RenderTargetView>; 1],
     ID3D11Texture2D,
     [Option<ID3D11ShaderResourceView>; 1],
@@ -1090,15 +1211,13 @@ fn create_resources(
     [Option<ID3D11RenderTargetView>; 1],
     [D3D11_VIEWPORT; 1],
 )> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+    let render_target_view = create_render_target_view(swap_chain, &devices.device)?;
     let (path_intermediate_texture, path_intermediate_srv) =
         create_path_intermediate_texture(&devices.device, width, height)?;
     let (path_intermediate_msaa_texture, path_intermediate_msaa_view) =
         create_path_intermediate_msaa_texture_and_view(&devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
-        render_target,
         render_target_view,
         path_intermediate_texture,
         path_intermediate_srv,
@@ -1109,20 +1228,14 @@ fn create_resources(
 }
 
 #[inline]
-fn create_render_target_and_its_view(
+fn create_render_target_view(
     swap_chain: &IDXGISwapChain1,
     device: &ID3D11Device,
-) -> Result<(
-    ManuallyDrop<ID3D11Texture2D>,
-    [Option<ID3D11RenderTargetView>; 1],
-)> {
+) -> Result<[Option<ID3D11RenderTargetView>; 1]> {
     let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
     let mut render_target_view = None;
     unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
-    Ok((
-        ManuallyDrop::new(render_target),
-        [Some(render_target_view.unwrap())],
-    ))
+    Ok([Some(render_target_view.unwrap())])
 }
 
 #[inline]
@@ -1242,7 +1355,9 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    // accela patch: "over" instead of adding up the alphas, which made every translucent layer of
+    // a transparent window (selection on background) more opaque than its colors say.
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1282,7 +1397,7 @@ fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11Ble
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1388,19 +1503,14 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 
 const BUFFER_COUNT: usize = 3;
 
+/// accela patch: bytecode comes from fxc.exe at build time when it was available
+/// (`gpui_precompiled_shaders`, set by build.rs) and otherwise from D3DCompile at runtime, out of
+/// sources embedded in the executable: a cross build has no fxc, and compiling from the checkout's
+/// path (what upstream's debug builds do) breaks as soon as the executable is moved.
 pub(crate) mod shader_resources {
     use anyhow::Result;
 
-    #[cfg(debug_assertions)]
-    use windows::{
-        Win32::Graphics::Direct3D::{
-            Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompileFromFile},
-            ID3DBlob,
-        },
-        core::{HSTRING, PCSTR},
-    };
-
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     pub(crate) enum ShaderModule {
         Quad,
         Shadow,
@@ -1412,7 +1522,7 @@ pub(crate) mod shader_resources {
         EmojiRasterization,
     }
 
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     pub(crate) enum ShaderTarget {
         Vertex,
         Fragment,
@@ -1420,155 +1530,223 @@ pub(crate) mod shader_resources {
 
     pub(crate) struct RawShaderBytes<'t> {
         inner: &'t [u8],
-
-        #[cfg(debug_assertions)]
-        _blob: ID3DBlob,
     }
 
     impl<'t> RawShaderBytes<'t> {
         pub(crate) fn new(module: ShaderModule, target: ShaderTarget) -> Result<Self> {
-            #[cfg(not(debug_assertions))]
-            {
-                Ok(Self::from_bytes(module, target))
-            }
-            #[cfg(debug_assertions)]
-            {
-                let blob = build_shader_blob(module, target)?;
-                let inner = unsafe {
-                    std::slice::from_raw_parts(
-                        blob.GetBufferPointer() as *const u8,
-                        blob.GetBufferSize(),
-                    )
-                };
-                Ok(Self { inner, _blob: blob })
-            }
+            #[cfg(gpui_precompiled_shaders)]
+            let inner = precompiled(module, target);
+            #[cfg(not(gpui_precompiled_shaders))]
+            let inner = runtime::compiled(module, target)?;
+            Ok(Self { inner })
         }
 
         pub(crate) fn as_bytes(&'t self) -> &'t [u8] {
             self.inner
         }
+    }
 
-        #[cfg(not(debug_assertions))]
-        fn from_bytes(module: ShaderModule, target: ShaderTarget) -> Self {
-            let bytes = match module {
-                ShaderModule::Quad => match target {
-                    ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
-                    ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
-                },
-                ShaderModule::Shadow => match target {
-                    ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
-                    ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
-                },
-                ShaderModule::Underline => match target {
-                    ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
-                },
-                ShaderModule::PathRasterization => match target {
-                    ShaderTarget::Vertex => PATH_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_RASTERIZATION_FRAGMENT_BYTES,
-                },
-                ShaderModule::PathSprite => match target {
-                    ShaderTarget::Vertex => PATH_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => PATH_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::MonochromeSprite => match target {
-                    ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => MONOCHROME_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::PolychromeSprite => match target {
-                    ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
-                    ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
-                },
-                ShaderModule::EmojiRasterization => match target {
-                    ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
-                    ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
-                },
-            };
-            Self { inner: bytes }
+    #[cfg(gpui_precompiled_shaders)]
+    fn precompiled(module: ShaderModule, target: ShaderTarget) -> &'static [u8] {
+        match module {
+            ShaderModule::Quad => match target {
+                ShaderTarget::Vertex => QUAD_VERTEX_BYTES,
+                ShaderTarget::Fragment => QUAD_FRAGMENT_BYTES,
+            },
+            ShaderModule::Shadow => match target {
+                ShaderTarget::Vertex => SHADOW_VERTEX_BYTES,
+                ShaderTarget::Fragment => SHADOW_FRAGMENT_BYTES,
+            },
+            ShaderModule::Underline => match target {
+                ShaderTarget::Vertex => UNDERLINE_VERTEX_BYTES,
+                ShaderTarget::Fragment => UNDERLINE_FRAGMENT_BYTES,
+            },
+            ShaderModule::PathRasterization => match target {
+                ShaderTarget::Vertex => PATH_RASTERIZATION_VERTEX_BYTES,
+                ShaderTarget::Fragment => PATH_RASTERIZATION_FRAGMENT_BYTES,
+            },
+            ShaderModule::PathSprite => match target {
+                ShaderTarget::Vertex => PATH_SPRITE_VERTEX_BYTES,
+                ShaderTarget::Fragment => PATH_SPRITE_FRAGMENT_BYTES,
+            },
+            ShaderModule::MonochromeSprite => match target {
+                ShaderTarget::Vertex => MONOCHROME_SPRITE_VERTEX_BYTES,
+                ShaderTarget::Fragment => MONOCHROME_SPRITE_FRAGMENT_BYTES,
+            },
+            ShaderModule::PolychromeSprite => match target {
+                ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
+                ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+            },
+            ShaderModule::EmojiRasterization => match target {
+                ShaderTarget::Vertex => EMOJI_RASTERIZATION_VERTEX_BYTES,
+                ShaderTarget::Fragment => EMOJI_RASTERIZATION_FRAGMENT_BYTES,
+            },
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
-        unsafe {
-            use windows::Win32::Graphics::{
-                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
-
-            let shader_name = if matches!(entry, ShaderModule::EmojiRasterization) {
-                "color_text_raster.hlsl"
-            } else {
-                "shaders.hlsl"
-            };
-
-            let entry = format!(
-                "{}_{}\0",
-                entry.as_str(),
-                match target {
-                    ShaderTarget::Vertex => "vertex",
-                    ShaderTarget::Fragment => "fragment",
-                }
-            );
-            let target = match target {
-                ShaderTarget::Vertex => "vs_4_1\0",
-                ShaderTarget::Fragment => "ps_4_1\0",
-            };
-
-            let mut compile_blob = None;
-            let mut error_blob = None;
-            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(&format!("src/platform/windows/{}", shader_name))
-                .canonicalize()?;
-
-            let entry_point = PCSTR::from_raw(entry.as_ptr());
-            let target_cstr = PCSTR::from_raw(target.as_ptr());
-
-            // really dirty trick because winapi bindings are unhappy otherwise
-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
-            );
-
-            let ret = D3DCompileFromFile(
-                &HSTRING::from(shader_path.to_str().unwrap()),
-                None,
-                include_handler,
-                entry_point,
-                target_cstr,
-                D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
-                0,
-                &mut compile_blob,
-                Some(&mut error_blob),
-            );
-            if ret.is_err() {
-                let Some(error_blob) = error_blob else {
-                    return Err(anyhow::anyhow!("{ret:?}"));
-                };
-
-                let error_string =
-                    std::ffi::CStr::from_ptr(error_blob.GetBufferPointer() as *const i8)
-                        .to_string_lossy();
-                log::error!("Shader compile error: {}", error_string);
-                return Err(anyhow::anyhow!("Compile error: {}", error_string));
-            }
-            Ok(compile_blob.unwrap())
-        }
-    }
-
-    #[cfg(not(debug_assertions))]
+    #[cfg(gpui_precompiled_shaders)]
     include!(concat!(env!("OUT_DIR"), "/shaders_bytes.rs"));
 
-    #[cfg(debug_assertions)]
-    impl ShaderModule {
-        pub fn as_str(&self) -> &str {
-            match self {
-                ShaderModule::Quad => "quad",
-                ShaderModule::Shadow => "shadow",
-                ShaderModule::Underline => "underline",
-                ShaderModule::PathRasterization => "path_rasterization",
-                ShaderModule::PathSprite => "path_sprite",
-                ShaderModule::MonochromeSprite => "monochrome_sprite",
-                ShaderModule::PolychromeSprite => "polychrome_sprite",
-                ShaderModule::EmojiRasterization => "emoji_rasterization",
+    /// Whether instances are in a texture instead of a structured buffer, because the compiler
+    /// doesn't know those (`portable_shaders`). Never the case on Windows.
+    pub(crate) fn instances_in_texture() -> bool {
+        #[cfg(gpui_precompiled_shaders)]
+        return false;
+        #[cfg(not(gpui_precompiled_shaders))]
+        runtime::needs_portable_source()
+    }
+
+    #[cfg(not(gpui_precompiled_shaders))]
+    mod runtime {
+        use super::{ShaderModule, ShaderTarget};
+        use crate::platform::windows::portable_shaders;
+        use anyhow::{Context as _, Result};
+        use collections::HashMap;
+        use parking_lot::Mutex;
+        use std::{ffi::CString, sync::LazyLock};
+        use windows::{
+            Win32::Graphics::Direct3D::{
+                Fxc::{
+                    D3DCOMPILE_DEBUG, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_SKIP_OPTIMIZATION,
+                    D3DCompile,
+                },
+                ID3DBlob,
+            },
+            core::PCSTR,
+        };
+
+        /// Every window (and every device recovery) builds its own pipelines, so the bytecode is
+        /// compiled once per process. Sixteen entries at most, which is why they can be leaked.
+        pub(super) fn compiled(
+            module: ShaderModule,
+            target: ShaderTarget,
+        ) -> Result<&'static [u8]> {
+            static CACHE: LazyLock<Mutex<HashMap<(ShaderModule, ShaderTarget), &'static [u8]>>> =
+                LazyLock::new(Default::default);
+            let mut cache = CACHE.lock();
+            if let Some(bytes) = cache.get(&(module, target)) {
+                return Ok(bytes);
+            }
+            let mut source = source(module);
+            if needs_portable_source() {
+                source = portable_shaders::rewrite(&source);
+            }
+            let bytes: &'static [u8] = Vec::leak(compile(&source, module, target)?);
+            cache.insert((module, target), bytes);
+            Ok(bytes)
+        }
+
+        pub(super) fn needs_portable_source() -> bool {
+            static NEEDED: LazyLock<bool> = LazyLock::new(|| {
+                const PROBE: &str = "StructuredBuffer<uint> b: register(t1);
+                    float4 quad_vertex(uint id: SV_InstanceID): SV_Position { return b[id]; }";
+                let result = compile(PROBE, ShaderModule::Quad, ShaderTarget::Vertex);
+                if let Err(error) = &result {
+                    log::warn!("Using the portable shaders: {error}");
+                }
+                result.is_err()
+            });
+            *NEEDED
+        }
+
+        fn source(module: ShaderModule) -> String {
+            let source = match module {
+                ShaderModule::EmojiRasterization => include_str!("color_text_raster.hlsl"),
+                _ => include_str!("shaders.hlsl"),
+            };
+            // The only include there is; expanding it here saves an ID3DInclude implementation.
+            source.replace(
+                "#include \"alpha_correction.hlsl\"",
+                include_str!("alpha_correction.hlsl"),
+            )
+        }
+
+        fn compile(source: &str, module: ShaderModule, target: ShaderTarget) -> Result<Vec<u8>> {
+            let (stage, profile) = match target {
+                ShaderTarget::Vertex => ("vertex", c"vs_4_1"),
+                ShaderTarget::Fragment => ("fragment", c"ps_4_1"),
+            };
+            let entry_point = CString::new(format!("{}_{stage}", module.as_str()))?;
+            let flags = if cfg!(debug_assertions) {
+                D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
+            } else {
+                D3DCOMPILE_OPTIMIZATION_LEVEL3
+            };
+
+            let mut code = None;
+            let mut messages = None;
+            let result = unsafe {
+                D3DCompile(
+                    source.as_ptr() as *const _,
+                    source.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    PCSTR::from_raw(entry_point.as_ptr() as *const u8),
+                    PCSTR::from_raw(profile.as_ptr() as *const u8),
+                    flags,
+                    0,
+                    &mut code,
+                    Some(&mut messages),
+                )
+            };
+            if let Err(error) = result {
+                let messages = messages.map_or(String::new(), |blob| {
+                    String::from_utf8_lossy(blob_bytes(&blob)).into_owned()
+                });
+                anyhow::bail!("compiling shader {entry_point:?}: {error}\n{messages}");
+            }
+            let code = code.context("D3DCompile succeeded without producing code")?;
+            Ok(blob_bytes(&code).to_vec())
+        }
+
+        fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts(
+                    blob.GetBufferPointer() as *const u8,
+                    blob.GetBufferSize(),
+                )
+            }
+        }
+
+        impl ShaderModule {
+            fn as_str(&self) -> &'static str {
+                match self {
+                    ShaderModule::Quad => "quad",
+                    ShaderModule::Shadow => "shadow",
+                    ShaderModule::Underline => "underline",
+                    ShaderModule::PathRasterization => "path_rasterization",
+                    ShaderModule::PathSprite => "path_sprite",
+                    ShaderModule::MonochromeSprite => "monochrome_sprite",
+                    ShaderModule::PolychromeSprite => "polychrome_sprite",
+                    ShaderModule::EmojiRasterization => "emoji_rasterization",
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn every_shader_compiles_from_the_embedded_sources_once() {
+                for module in [
+                    ShaderModule::Quad,
+                    ShaderModule::Shadow,
+                    ShaderModule::Underline,
+                    ShaderModule::PathRasterization,
+                    ShaderModule::PathSprite,
+                    ShaderModule::MonochromeSprite,
+                    ShaderModule::PolychromeSprite,
+                    ShaderModule::EmojiRasterization,
+                ] {
+                    for target in [ShaderTarget::Vertex, ShaderTarget::Fragment] {
+                        let bytes = compiled(module, target).unwrap();
+                        assert_eq!(&bytes[..4], b"DXBC", "{module:?} {target:?}");
+                        let again = compiled(module, target).unwrap();
+                        assert_eq!(bytes.as_ptr(), again.as_ptr(), "served from the cache");
+                    }
+                }
             }
         }
     }

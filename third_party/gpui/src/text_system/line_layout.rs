@@ -409,6 +409,33 @@ pub(crate) struct LineLayoutIndex {
     wrapped_lines_index: usize,
 }
 
+/// accela patch: put every character exactly on a grid of `width`. Upstream counts glyphs
+/// instead of characters (so an accent drawn as its own glyph shifts the rest of the line),
+/// leaves errors of up to a pixel, and doesn't update the line's width (so underlines at
+/// the end of a line have the wrong length).
+fn force_cell_width(layout: &mut LineLayout, text: &str, width: Pixels) {
+    use unicode_segmentation::UnicodeSegmentation;
+    // Where each cell starts. In ASCII text a cell is a byte.
+    let starts: Option<Vec<usize>> =
+        (!text.is_ascii()).then(|| text.grapheme_indices(true).map(|(i, _)| i).collect());
+    let column = |index: usize| match &starts {
+        Some(s) => s.partition_point(|start| *start <= index).saturating_sub(1),
+        None => index,
+    };
+    // Glyphs of the same cell (a letter and its accents) keep their relative positions.
+    let mut cell: Option<(usize, Pixels)> = None;
+    for glyph in layout.runs.iter_mut().flat_map(|run| run.glyphs.iter_mut()) {
+        let col = column(glyph.index);
+        let natural = match cell {
+            Some((c, x)) if c == col => x,
+            _ => glyph.position.x,
+        };
+        cell = Some((col, natural));
+        glyph.position.x = col as f32 * width + (glyph.position.x - natural);
+    }
+    layout.width = starts.map_or(text.len(), |s| s.len()) as f32 * width;
+}
+
 impl LineLayoutCache {
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         Self {
@@ -566,15 +593,7 @@ impl LineLayoutCache {
                 .layout_line(&text, font_size, runs);
 
             if let Some(force_width) = force_width {
-                let mut glyph_pos = 0;
-                for run in layout.runs.iter_mut() {
-                    for glyph in run.glyphs.iter_mut() {
-                        if (glyph.position.x - glyph_pos * force_width).abs() > px(1.) {
-                            glyph.position.x = glyph_pos * force_width;
-                        }
-                        glyph_pos += 1;
-                    }
-                }
+                force_cell_width(&mut layout, &text, force_width);
             }
 
             let key = Arc::new(CacheKey {

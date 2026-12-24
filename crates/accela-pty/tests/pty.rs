@@ -1,10 +1,12 @@
 //! Real-process PTY tests. Each runs a short /bin/sh script; no sleeps are used for
 //! synchronization (we wait on output or EOF), so they're fast and deterministic.
+//! The Windows counterparts are in `windows.rs`.
+#![cfg(unix)]
 
-use accela_pty::{Command, Pty};
+use accela_pty::{Command, Pty, PtyReader};
 use std::io::{Read, Write};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -27,10 +29,10 @@ fn read_all(pty: &Pty) -> String {
 }
 
 /// Read until `needle` appears.
-fn read_until(r: &mut std::fs::File, needle: &str) -> String {
+fn read_until(r: &mut PtyReader, needle: &str) -> String {
     let mut out = Vec::new();
     let mut buf = [0u8; 1024];
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while !String::from_utf8_lossy(&out).contains(needle) {
         assert!(start.elapsed() < TIMEOUT, "timed out waiting for {needle:?}, got {:?}", String::from_utf8_lossy(&out));
         let n = r.read(&mut buf).expect("read");
@@ -113,23 +115,27 @@ fn parent_fds_do_not_leak() {
     // An fd opened *without* O_CLOEXEC must still not reach the child.
     let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY) };
     assert!(fd > 2);
-    let p = Pty::spawn(&sh(&format!("[ -e /proc/$$/fd/{fd} ] && echo LEAKED || echo clean")), 80, 24).unwrap();
+    // And 3 is what the pipe that reports a failed exec uses.
+    let script = format!("[ -e /proc/$$/fd/{fd} ] || [ -e /proc/$$/fd/3 ] && echo LEAKED || echo clean");
+    let p = Pty::spawn(&sh(&script), 80, 24).unwrap();
     let out = read_all(&p);
     unsafe { libc::close(fd) };
     assert!(out.contains("clean"), "{out}");
 }
 
 #[test]
-fn signal_mask_is_cleared() {
-    // Block SIGINT in this thread; the child must not inherit it.
+fn signal_state_is_not_inherited() {
+    // Block SIGINT in this thread. SIGPIPE is already ignored: Rust does that to every program.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGINT);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
-    let p = Pty::spawn(&sh("grep SigBlk /proc/self/status"), 80, 24).unwrap();
-    assert!(read_all(&p).contains("0000000000000000"));
+    // Not through a shell: dash cleans up the mask by itself.
+    let grep = Command::new("grep").arg("-E").arg("SigBlk|SigIgn").arg("/proc/self/status");
+    let out = read_all(&Pty::spawn(&grep, 80, 24).unwrap());
+    assert_eq!(out.matches("0000000000000000").count(), 2, "{out}");
 }
 
 #[test]
@@ -150,7 +156,7 @@ fn ctrl_c_interrupts_foreground_job() {
     // makes the shell defer the signal — a race in the test, not in the terminal).
     let mut p = Pty::spawn(&sh("exec sleep 30"), 80, 24).unwrap();
     let comm = format!("/proc/{}/comm", p.pid());
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while std::fs::read_to_string(&comm).map(|c| c.trim() != "sleep").unwrap_or(true) {
         assert!(start.elapsed() < TIMEOUT, "child never became `sleep`");
         std::thread::yield_now();
@@ -162,13 +168,32 @@ fn ctrl_c_interrupts_foreground_job() {
 
 #[test]
 fn drop_terminates_and_reaps_child() {
-    let p = Pty::spawn(&sh("echo up; sleep 30"), 80, 24).unwrap();
+    drop_ends("echo up; sleep 30");
+}
+
+#[test]
+fn drop_lets_the_program_say_goodbye() {
+    let p = Pty::spawn(&sh("trap 'echo bye; exit' HUP; echo up; read x"), 80, 24).unwrap();
+    let mut r = p.reader().unwrap();
+    read_until(&mut r, "up");
+    drop(p);
+    read_until(&mut r, "bye");
+}
+
+#[test]
+fn drop_kills_a_program_that_ignores_the_hangup() {
+    drop_ends("trap '' HUP; echo up; exec sleep 30");
+}
+
+/// Drop the terminal of `script` when it has printed "up", and wait until its process is gone.
+fn drop_ends(script: &str) {
+    let p = Pty::spawn(&sh(script), 80, 24).unwrap();
     let mut r = p.reader().unwrap();
     read_until(&mut r, "up");
     let pid = p.pid();
     drop(p);
     // The reaper thread collects the child shortly after SIGHUP.
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     loop {
         let gone = unsafe { libc::kill(pid, 0) } != 0;
         if gone {
@@ -180,14 +205,67 @@ fn drop_terminates_and_reaps_child() {
 }
 
 #[test]
-fn poll_reports_pending_output() {
-    let p = Pty::spawn(&sh("read x; printf hello; read y"), 80, 24).unwrap();
+fn one_batch_takes_everything_that_is_waiting() {
+    // More than a terminal hands out in one read, less than what would block the writer.
+    let mut p = Pty::spawn(&sh("printf %09000d 0"), 80, 24).unwrap();
+    assert_eq!(p.wait().unwrap(), 0);
+    let mut buf = vec![0; 64 * 1024];
+    assert_eq!(p.reader().unwrap().read_batch(&mut buf).unwrap(), (9000, true));
+}
+
+/// A shell that starts `job` in the background like an interactive one (`set -m`: in a process
+/// group of its own, which isn't hung up with the shell) and then runs `rest`.
+fn with_job(job: &str, rest: &str) -> Command {
+    sh(&format!("set -m; {job} & echo job=$!.; {rest}"))
+}
+
+/// Ends the job, whose id is in `out`. It must still have been running.
+fn kill_job(out: &str) {
+    let pid = out.split_once("job=").unwrap().1.split('.').next().unwrap().parse().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "{out}");
+}
+
+#[test]
+fn the_session_ends_with_the_shell_even_if_a_job_stays_behind() {
+    // The job has the terminal open, so the kernel reports no end. Nor may the shell's last
+    // words get lost now that it isn't the kernel who says when to stop.
+    for i in 0..20 {
+        let mut p = Pty::spawn(&with_job("sleep 60", &format!("echo token-{i}-end; exit 4")), 80, 24).unwrap();
+        let out = read_all(&p);
+        assert!(out.contains(&format!("token-{i}-end")), "{out:?}");
+        // The code is there as soon as the output has ended.
+        assert_eq!(p.try_wait().unwrap(), Some(4));
+        kill_job(&out);
+    }
+}
+
+#[test]
+fn noisy_jobs_cannot_keep_the_session_open() {
+    let mut p = Pty::spawn(&with_job("yes & yes & yes & yes", "read x"), 80, 24).unwrap();
     let mut r = p.reader().unwrap();
-    // Nothing yet: the child is blocked on `read`.
-    assert!(!accela_pty::poll_readable(&r, 0).unwrap());
+    read_until(&mut r, "y\r\ny");
     p.writer().unwrap().write_all(b"\n").unwrap();
-    // Echo + output arrive; poll with a timeout instead of sleeping.
-    assert!(accela_pty::poll_readable(&r, 10_000).unwrap());
-    read_until(&mut r, "hello");
-    p.writer().unwrap().write_all(b"\n").unwrap();
+    p.wait().unwrap();
+    let mut len = 0;
+    while let n @ 1.. = r.read(&mut [0; 512]).unwrap() {
+        len += n;
+        assert!(len < 100_000, "this would go on forever");
+        // Slower than they are, as a busy window is: there is always more to read.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1) {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[test]
+fn the_reader_ends_after_drop_even_if_a_job_stays_behind() {
+    let p = Pty::spawn(&with_job("sleep 60", "echo up; read x"), 80, 24).unwrap();
+    let mut r = p.reader().unwrap();
+    let out = read_until(&mut r, "up");
+    drop(p);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(std::io::copy(&mut r, &mut std::io::sink())));
+    rx.recv_timeout(TIMEOUT).expect("the reader is stuck").unwrap();
+    kill_job(&out);
 }

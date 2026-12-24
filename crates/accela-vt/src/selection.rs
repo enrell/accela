@@ -50,6 +50,12 @@ impl Selection {
         Self { kind, anchor: at, head: at }
     }
 
+    /// Everything: scrollback and screen, or just the screen of a full-screen program.
+    /// `None` if it's all blank.
+    pub fn all(term: &Term) -> Option<Self> {
+        SelectionRange::all(term).map(Self::from)
+    }
+
     pub fn update(&mut self, head: Point) {
         self.head = head;
     }
@@ -80,7 +86,27 @@ impl Selection {
     }
 }
 
+/// So that a range computed elsewhere (a command's output, a hint) can be selected.
+impl From<SelectionRange> for Selection {
+    fn from(r: SelectionRange) -> Self {
+        let kind = if r.block { SelectionKind::Block } else { SelectionKind::Simple };
+        Self { kind, anchor: r.start, head: r.end }
+    }
+}
+
 impl SelectionRange {
+    /// See [`Selection::all`]. Blank lines at the end are left out.
+    pub fn all(term: &Term) -> Option<Self> {
+        let (first, end) = term.line_id_range();
+        let first = if term.modes().alt_screen { term.visible_line_id(0) } else { first };
+        (first..end).rev().find_map(|line| {
+            let row = term.line(line)?;
+            let col = row.cells.iter().rposition(|c| c.c != ' ')?;
+            let col = if row.is_paired_spacer(col + 1) { col + 1 } else { col };
+            Some(Self { start: Point { line: first, col: 0 }, end: Point { line, col }, block: false })
+        })
+    }
+
     pub fn contains(&self, line: u64, col: usize) -> bool {
         if line < self.start.line || line > self.end.line {
             return false;
@@ -140,14 +166,14 @@ fn word_boundary(term: &Term, p: Point, forward: bool) -> Point {
         let next = if forward {
             if cur.col + 1 < cols {
                 Some(Point { line: cur.line, col: cur.col + 1 })
-            } else if term.line(cur.line).is_some_and(|r| r.wrapped) {
+            } else if term.continues(cur.line) {
                 Some(Point { line: cur.line + 1, col: 0 })
             } else {
                 None
             }
         } else if cur.col > 0 {
             Some(Point { line: cur.line, col: cur.col - 1 })
-        } else if cur.line > 0 && term.line(cur.line - 1).is_some_and(|r| r.wrapped) {
+        } else if cur.line > 0 && term.continues(cur.line - 1) {
             Some(Point { line: cur.line - 1, col: cols - 1 })
         } else {
             None
@@ -164,14 +190,14 @@ fn word_boundary(term: &Term, p: Point, forward: bool) -> Point {
 }
 
 fn logical_start(term: &Term, mut line: u64) -> u64 {
-    while line > 0 && term.line(line - 1).is_some_and(|r| r.wrapped) {
+    while line > 0 && term.continues(line - 1) {
         line -= 1;
     }
     line
 }
 
 fn logical_end(term: &Term, mut line: u64) -> u64 {
-    while term.line(line).is_some_and(|r| r.wrapped) && term.line(line + 1).is_some() {
+    while term.continues(line) && term.line(line + 1).is_some() {
         line += 1;
     }
     line
@@ -180,8 +206,24 @@ fn logical_end(term: &Term, mut line: u64) -> u64 {
 /// Schemes we recognize in plain text and allow to be opened.
 pub const URL_SCHEMES: &[&str] = &["https://", "http://", "file://", "mailto:", "ftp://"];
 
-fn is_url_char(c: char) -> bool {
+pub(crate) fn is_url_char(c: char) -> bool {
     !c.is_whitespace() && !c.is_control() && !matches!(c, '<' | '>' | '"' | '`' | '{' | '}' | '|' | '\\' | '^' | '\0')
+}
+
+/// Length of the URL at the start of `s` without the punctuation of the text around it.
+/// Balanced parentheses belong to the URL.
+pub(crate) fn trim_url(s: &[char]) -> usize {
+    let mut len = s.len();
+    let mut open = s.iter().filter(|c| **c == '(').count() as isize - s.iter().filter(|c| **c == ')').count() as isize;
+    while len > 0 {
+        match s[len - 1] {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']' => {}
+            ')' if open < 0 => open += 1,
+            _ => break,
+        }
+        len -= 1;
+    }
+    len
 }
 
 /// The URL under (`line`, `col`), if the text there looks like one. Follows soft wraps.
@@ -215,32 +257,17 @@ pub fn url_at(term: &Term, line: u64, col: usize) -> Option<String> {
     while end < chars.len() && is_url_char(chars[end]) {
         end += 1;
     }
-    let word: String = chars[start..end].iter().collect();
     // The scheme may start in the middle of the word (e.g. "(https://x)" or "url=https://x").
-    let off_in_word = chars[start..target].iter().map(|c| c.len_utf8()).sum::<usize>();
-    let (scheme_at, _) = URL_SCHEMES
-        .iter()
-        .filter_map(|s| word.find(s).map(|i| (i, s)))
-        .filter(|(i, _)| *i <= off_in_word)
-        .max_by_key(|(i, _)| *i)?;
-    let mut url = &word[scheme_at..];
-    // Trim trailing punctuation, keeping balanced parentheses.
-    loop {
-        let last = url.chars().last()?;
-        let trim = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']' => true,
-            ')' => url.matches('(').count() < url.matches(')').count(),
-            _ => false,
-        };
-        if !trim {
-            break;
-        }
-        url = &url[..url.len() - last.len_utf8()];
-    }
-    if off_in_word >= scheme_at + url.len() || URL_SCHEMES.contains(&url) {
+    let before = target - start;
+    let word = &chars[start..end];
+    let starts = |i: usize, s: &str| s.chars().zip(&word[i..]).filter(|(a, b)| a == *b).count() == s.len();
+    let (at, scheme) = (0..=before).rev().find_map(|i| URL_SCHEMES.iter().find(|s| starts(i, s)).map(|s| (i, s)))?;
+    let len = trim_url(&word[at..]);
+    // On the punctuation after it, or there is nothing after the scheme.
+    if before >= at + len || len <= scheme.len() {
         return None;
     }
-    Some(url.to_string())
+    Some(word[at..at + len].iter().collect())
 }
 
 #[cfg(test)]
@@ -328,6 +355,39 @@ mod tests {
         let t = term("javascript:alert(1) https:// plain", 80, 1);
         assert_eq!(url_at(&t, t.visible_line_id(0), 3), None);
         assert_eq!(url_at(&t, t.visible_line_id(0), 22), None);
+    }
+
+    #[test]
+    fn select_all_and_ranges() {
+        let mut t = term("one\r\ntwo\r\n日\r\n\r\n", 6, 3);
+        let s = Selection::all(&t).unwrap();
+        assert_eq!(s.range(&t).unwrap().text(&t), "one\ntwo\n日");
+        assert_eq!(SelectionRange::all(&t).unwrap().end.col, 1);
+        // Full-screen programs own their screen: the history behind it is something else.
+        t.feed(b"\x1b[?1049h\x1b[Hvim");
+        assert_eq!(SelectionRange::all(&t).unwrap().text(&t), "vim");
+        assert!(Selection::all(&Term::new(5, 5)).is_none());
+    }
+
+    #[test]
+    fn spaces_at_a_soft_wrap_survive_in_the_scrollback() {
+        // "hello " fills the row exactly: its space is text, not padding.
+        let mut t = term("hello world\r\n", 6, 2);
+        let line = t.line_id_range().0;
+        t.feed(b"1\r\n2\r\n3\r\n4");
+        assert!(line < t.visible_line_id(0));
+        let s = Selection::new(SelectionKind::Line, Point { line, col: 0 });
+        assert_eq!(s.range(&t).unwrap().text(&t), "hello world");
+    }
+
+    #[test]
+    fn alternate_screen_does_not_continue_the_scrollback() {
+        // The last scrollback row wraps into the primary screen, not into the other one.
+        let t = term("aaaaaaaaaaaaaa\x1b[?1049h\x1b[Hbb", 5, 2);
+        for kind in [SelectionKind::Word, SelectionKind::Line] {
+            let s = Selection::new(kind, pt(&t, 0, 0));
+            assert_eq!(s.range(&t).unwrap().text(&t), "bb");
+        }
     }
 
     #[test]

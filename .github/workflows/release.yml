@@ -115,26 +115,72 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          name="accela-v$version-$TARGET"
-          mkdir -p "dist/$name"
-          install -m755 target/release/accela "dist/$name/accela"
-          "dist/$name/accela" --version
-          cp README.md LICENSE "dist/$name/"
-          cp third_party/gpui/LICENSE-APACHE "dist/$name/LICENSE-APACHE.gpui"
-          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
-          rm -r "dist/$name"
+          target/release/accela --version
+          scripts/package-linux.sh "$TARGET"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: accela-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: build ${{ matrix.target }}
+    needs: verify
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    env:
+      TARGET: ${{ matrix.target }}
+      # No Visual C++ redistributable needed on the user's machine.
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { rustup toolchain install }
+          rustup target add $env:TARGET
+
+      - name: Build
+        run: cargo build --locked --release -p accela --target $env:TARGET
+
+      - name: Package
+        run: ./scripts/package-windows.ps1 $env:TARGET "target/$env:TARGET/release/accela.exe"
+
+      - name: The packaged app runs
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          $zip = Get-ChildItem dist/*.zip | Select-Object -First 1
+          Expand-Archive $zip $env:RUNNER_TEMP/unpacked
+          $exe = Get-ChildItem -Recurse $env:RUNNER_TEMP/unpacked -Filter accela.exe | Select-Object -First 1
+          ./scripts/windows-smoke.ps1 -Exe $exe.FullName -Out smoke
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accela-${{ matrix.target }}
+          path: |
+            dist/*.zip
+            dist/*.exe
           if-no-files-found: error
           retention-days: 7
 
   publish:
     name: publish release
-    needs: build
+    needs: [build, build-windows]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -151,16 +197,20 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz *.deb *.zip *.exe > SHA256SUMS
           cat SHA256SUMS
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.zip
+            dist/*.exe
 
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --verify-tag --generate-notes --title "accela $TAG" dist/*.tar.gz dist/SHA256SUMS
+        run: gh release create "$TAG" --verify-tag --generate-notes --title "accela $TAG" dist/*.tar.gz dist/*.deb dist/*.zip dist/*.exe dist/SHA256SUMS

@@ -9,7 +9,11 @@ use windows::{
     },
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::*, Graphics::Dwm::*, System::LibraryLoader::LoadLibraryA,
+        Foundation::*,
+        Graphics::Dwm::*,
+        System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExA,
+        },
         UI::WindowsAndMessaging::*,
     },
     core::{BOOL, HSTRING, PCSTR},
@@ -206,8 +210,15 @@ pub(crate) fn with_dll_library<R, F>(dll_name: PCSTR, f: F) -> Result<R>
 where
     F: FnOnce(HMODULE) -> Result<R>,
 {
+    // accela patch: the default search includes the current directory and PATH, and a terminal is
+    // started in all kinds of directories.
     let library = unsafe {
-        LoadLibraryA(dll_name).with_context(|| format!("Loading dll: {}", dll_name.display()))?
+        LoadLibraryExA(
+            dll_name,
+            None,
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .with_context(|| format!("Loading dll: {}", dll_name.display()))?
     };
     let result = f(library);
     unsafe {

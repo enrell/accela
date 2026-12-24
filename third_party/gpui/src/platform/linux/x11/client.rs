@@ -4,6 +4,7 @@ use ashpd::WindowIdentifier;
 use calloop::{
     EventLoop, LoopHandle, RegistrationToken,
     generic::{FdWrapper, Generic},
+    timer::Timer,
 };
 use collections::HashMap;
 use core::str;
@@ -11,7 +12,7 @@ use http_client::Url;
 use log::Level;
 use smallvec::SmallVec;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashSet},
     ops::Deref,
     path::PathBuf,
@@ -80,8 +81,6 @@ const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
-    refresh_state: Option<RefreshState>,
-    expose_event_received: bool,
     last_visibility: Visibility,
     is_mapped: bool,
 }
@@ -100,15 +99,96 @@ impl Deref for WindowRef {
     }
 }
 
-enum RefreshState {
-    Hidden {
-        refresh_rate: Duration,
-    },
-    PeriodicRefresh {
-        refresh_rate: Duration,
-        event_loop_token: RegistrationToken,
-    },
+/// accela patch: decides when a window draws. Upstream ran a timer at the refresh rate for every
+/// visible window, 60 or more wakeups per second with nothing to draw. Now the window asks for a
+/// frame when it becomes dirty: the first one after a pause is drawn right away and the ones that
+/// follow at the refresh rate.
+///
+/// Knows its window by id only: the window's callbacks own the waker, and through it this.
+pub(crate) struct FrameScheduler {
+    loop_handle: LoopHandle<'static, X11Client>,
+    x_window: xproto::Window,
+    /// Unknown until the window is mapped.
+    refresh_rate: Cell<Option<Duration>>,
+    is_visible: Cell<bool>,
+    requested: Cell<bool>,
+    /// The server lost the contents (Expose): present even if nothing changed.
+    present: Cell<bool>,
+    /// When the last frame was due, rather than when it was drawn, for an even cadence.
+    last_frame: Cell<Option<Instant>>,
+    timer: Cell<Option<RegistrationToken>>,
 }
+
+impl FrameScheduler {
+    fn new(loop_handle: LoopHandle<'static, X11Client>, x_window: xproto::Window) -> Rc<Self> {
+        Rc::new(Self {
+            loop_handle,
+            x_window,
+            refresh_rate: Cell::new(None),
+            is_visible: Cell::new(false),
+            // A new window is dirty.
+            requested: Cell::new(true),
+            present: Cell::new(false),
+            last_frame: Cell::new(None),
+            timer: Cell::new(None),
+        })
+    }
+
+    /// Asks for one frame. Doesn't need the client's or the window's state, which may be borrowed
+    /// by whoever is changing the window.
+    pub(crate) fn request(self: &Rc<Self>) {
+        self.requested.set(true);
+        self.schedule();
+    }
+
+    fn set_visible(self: &Rc<Self>, visible: bool) {
+        self.is_visible.set(visible);
+        self.schedule();
+    }
+
+    fn schedule(self: &Rc<Self>) {
+        if !self.is_visible.get() || !self.requested.get() || self.timer.get().is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let refresh_rate = self.refresh_rate.get().unwrap_or(DEFAULT_REFRESH_RATE);
+        let due = self
+            .last_frame
+            .get()
+            .map_or(now, |last_frame| now.max(last_frame + refresh_rate));
+        let this = self.clone();
+        let timer =
+            self.loop_handle
+                .insert_source(Timer::from_deadline(due), move |due, _, client| {
+                    this.timer.set(None);
+                    // Hidden while waiting: the request stands until the window is shown again.
+                    if this.is_visible.get()
+                        && let Some(window) = client.get_window(this.x_window)
+                    {
+                        this.requested.set(false);
+                        this.last_frame.set(Some(due));
+                        window.refresh(RequestFrameOptions {
+                            require_presentation: this.present.take(),
+                            force_render: false,
+                        });
+                    }
+                    calloop::timer::TimeoutAction::Drop
+                });
+        match timer {
+            Ok(timer) => self.timer.set(Some(timer)),
+            Err(error) => log::error!("Failed to schedule a frame: {error}"),
+        }
+    }
+
+    fn cancel(&self) {
+        self.is_visible.set(false);
+        if let Some(timer) = self.timer.take() {
+            self.loop_handle.remove(timer);
+        }
+    }
+}
+
+const DEFAULT_REFRESH_RATE: Duration = Duration::from_micros(1_000_000 / 60);
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -183,6 +263,10 @@ pub struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
+    /// accela patch: a connection of its own for the GPU driver. Its threads wait for Present
+    /// events by reading from the socket, input events included, and don't tell anyone: with the
+    /// refresh timer gone, a key typed right after a frame could wait for the next event.
+    wsi_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     pub(crate) x_root_index: usize,
@@ -206,6 +290,9 @@ pub struct X11ClientState {
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
+    /// accela patch: the last key pressed and not released yet; pressing it again is auto-repeat
+    /// (`process_x11_events` drops the releases that the server makes up in between).
+    held_key: Option<xproto::Keycode>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -232,12 +319,8 @@ impl X11ClientStatePtr {
         };
         let mut state = client.0.borrow_mut();
 
-        if let Some(window_ref) = state.windows.remove(&x_window)
-            && let Some(RefreshState::PeriodicRefresh {
-                event_loop_token, ..
-            }) = window_ref.refresh_state
-        {
-            state.loop_handle.remove(event_loop_token);
+        if let Some(window_ref) = state.windows.remove(&x_window) {
+            window_ref.window.frames.cancel();
         }
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
@@ -424,6 +507,8 @@ impl X11Client {
         let clipboard = Clipboard::new().context("Failed to initialize clipboard")?;
 
         let xcb_connection = Rc::new(xcb_connection);
+        let (wsi_connection, _) =
+            XCBConnection::connect(None).context("Connecting to the X server for the GPU")?;
 
         let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
         let xim_handler = if ximc.is_some() {
@@ -487,6 +572,7 @@ impl X11Client {
 
             xkb_context,
             xcb_connection,
+            wsi_connection: Rc::new(wsi_connection),
             xkb_device_id,
             client_side_decorations_supported,
             x_root_index,
@@ -503,6 +589,7 @@ impl X11Client {
             compose_state,
             pre_edit_text: None,
             pre_key_char_down: None,
+            held_key: None,
             composing: false,
 
             cursor_handle,
@@ -610,9 +697,9 @@ impl X11Client {
             }
 
             for window in windows_to_refresh.into_iter() {
-                let mut state = self.0.borrow_mut();
-                if let Some(window) = state.windows.get_mut(&window) {
-                    window.expose_event_received = true;
+                if let Some(window) = self.get_window(window) {
+                    window.frames.present.set(true);
+                    window.frames.request();
                 }
             }
 
@@ -742,21 +829,21 @@ impl X11Client {
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = false;
                 }
-                state.update_refresh_loop(event.window);
+                state.update_visibility(event.window);
             }
             Event::MapNotify(event) => {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = true;
                 }
-                state.update_refresh_loop(event.window);
+                state.update_visibility(event.window);
             }
             Event::VisibilityNotify(event) => {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.last_visibility = event.state;
                 }
-                state.update_refresh_loop(event.window);
+                state.update_visibility(event.window);
             }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
@@ -919,6 +1006,7 @@ impl X11Client {
                 window.set_active(false);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = None;
+                state.held_key = None;
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
@@ -992,6 +1080,7 @@ impl X11Client {
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
                 state.pre_key_char_down.take();
+                let is_held = state.held_key.replace(event.detail) == Some(event.detail);
                 let keystroke = {
                     let code = event.detail.into();
                     let mut keystroke = crate::Keystroke::from_xkb(&state.xkb, modifiers, code);
@@ -1004,7 +1093,9 @@ impl X11Client {
                     // should be called after key_get_one_sym
                     state.xkb.update_key(code, xkbc::KeyDirection::Down);
 
-                    if let Some(mut compose_state) = state.compose_state.take() {
+                    if keystroke.can_compose()
+                        && let Some(mut compose_state) = state.compose_state.take()
+                    {
                         compose_state.feed(keysym);
                         match compose_state.status() {
                             xkbc::Status::Composed => {
@@ -1015,7 +1106,7 @@ impl X11Client {
                                 }
                             }
                             xkbc::Status::Composing => {
-                                keystroke.key_char = None;
+                                keystroke.set_composing(keysym);
                                 state.pre_edit_text = compose_state
                                     .utf8()
                                     .or(crate::Keystroke::underlying_dead_key(keysym));
@@ -1027,11 +1118,14 @@ impl X11Client {
                             }
                             xkbc::Status::Cancelled => {
                                 let pre_edit = state.pre_edit_text.take();
+                                let new_pre_edit = Keystroke::underlying_dead_key(keysym);
+                                state.pre_edit_text = new_pre_edit.clone();
                                 drop(state);
                                 if let Some(pre_edit) = pre_edit {
                                     window.handle_ime_commit(pre_edit);
                                 }
-                                if let Some(current_key) = Keystroke::underlying_dead_key(keysym) {
+                                if let Some(current_key) = new_pre_edit {
+                                    keystroke.set_composing(keysym);
                                     window.handle_ime_preedit(current_key);
                                 }
                                 state = self.0.borrow_mut();
@@ -1046,12 +1140,13 @@ impl X11Client {
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(crate::KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                 }));
             }
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
+                state.held_key.take_if(|key| *key == event.detail);
 
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
@@ -1471,6 +1566,8 @@ impl LinuxClient for X11Client {
             state.scale_factor,
             state.common.appearance,
             parent_window,
+            &state.wsi_connection,
+            FrameScheduler::new(state.loop_handle.clone(), x_window),
         )?;
         check_reply(
             || "Failed to set XdndAware property",
@@ -1487,8 +1584,6 @@ impl LinuxClient for X11Client {
 
         let window_ref = WindowRef {
             window: window.0.clone(),
-            refresh_state: None,
-            expose_event_received: false,
             last_visibility: Visibility::UNOBSCURED,
             is_mapped: false,
         };
@@ -1604,7 +1699,14 @@ impl LinuxClient for X11Client {
             return;
         };
 
-        event_loop.run(None, &mut self.clone(), |_| {}).log_err();
+        // accela patch: a reply that anything waited for may have brought events along, which are
+        // now in xcb's queue where epoll doesn't see them. The refresh timer used to pick them up.
+        event_loop
+            .run(None, &mut self.clone(), |client| {
+                let xcb_connection = client.0.borrow().xcb_connection.clone();
+                client.process_x11_events(&xcb_connection).log_err();
+            })
+            .log_err();
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -1695,122 +1797,56 @@ impl X11ClientState {
         self.xim_handler = Some(xim_handler);
     }
 
-    fn update_refresh_loop(&mut self, x_window: xproto::Window) {
-        let Some(window_ref) = self.windows.get_mut(&x_window) else {
+    fn update_visibility(&mut self, x_window: xproto::Window) {
+        let Some(window_ref) = self.windows.get(&x_window) else {
             return;
         };
         let is_visible = window_ref.is_mapped
             && !matches!(window_ref.last_visibility, Visibility::FULLY_OBSCURED);
-        match (is_visible, window_ref.refresh_state.take()) {
-            (false, refresh_state @ Some(RefreshState::Hidden { .. }))
-            | (false, refresh_state @ None)
-            | (true, refresh_state @ Some(RefreshState::PeriodicRefresh { .. })) => {
-                window_ref.refresh_state = refresh_state;
-            }
-            (
-                false,
-                Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                }),
-            ) => {
-                self.loop_handle.remove(event_loop_token);
-                window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
-            }
-            (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
-            (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
-                    return;
-                };
-
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
-
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
-                        );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
-
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
-            }
+        let frames = window_ref.window.frames.clone();
+        if is_visible && frames.refresh_rate.get().is_none() {
+            frames
+                .refresh_rate
+                .set(Some(self.query_refresh_rate(x_window)));
         }
+        frames.set_visible(is_visible);
     }
 
-    #[must_use]
-    fn start_refresh_loop(
-        &self,
-        x_window: xproto::Window,
-        refresh_rate: Duration,
-    ) -> RegistrationToken {
-        self.loop_handle
-            .insert_source(calloop::timer::Timer::immediate(), {
-                move |mut instant, (), client| {
-                    let xcb_connection = {
-                        let mut state = client.0.borrow_mut();
-                        let xcb_connection = state.xcb_connection.clone();
-                        if let Some(window) = state.windows.get_mut(&x_window) {
-                            let expose_event_received = window.expose_event_received;
-                            window.expose_event_received = false;
-                            let window = window.window.clone();
-                            drop(state);
-                            window.refresh(RequestFrameOptions {
-                                require_presentation: expose_event_received,
-                                force_render: false,
-                            });
-                        }
-                        xcb_connection
-                    };
-                    client.process_x11_events(&xcb_connection).log_err();
+    // Ideally this would be re-queried when the window changes screens, but there
+    // doesn't seem to be an efficient / straightforward way to do this. Should also be
+    // updated when screen configurations change.
+    fn query_refresh_rate(&self, x_window: xproto::Window) -> Duration {
+        let Some(screen_resources) = get_reply(
+            || "Failed to get screen resources",
+            self.xcb_connection
+                .randr_get_screen_resources_current(x_window),
+        )
+        .log_err() else {
+            return DEFAULT_REFRESH_RATE;
+        };
+        let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
+            let crtc_info = self
+                .xcb_connection
+                .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+                .ok()?
+                .reply()
+                .ok()?;
 
-                    // Take into account that some frames have been skipped
-                    let now = Instant::now();
-                    while instant < now {
-                        instant += refresh_rate;
-                    }
-                    calloop::timer::TimeoutAction::ToInstant(instant)
-                }
-            })
-            .expect("Failed to initialize window refresh timer")
+            screen_resources
+                .modes
+                .iter()
+                .find(|m| m.id == crtc_info.mode)
+        });
+        match mode_info {
+            Some(mode_info) => mode_refresh_rate(mode_info),
+            None => {
+                log::error!(
+                    "Failed to get screen mode info from xrandr, \
+                    defaulting to 60hz refresh rate."
+                );
+                DEFAULT_REFRESH_RATE
+            }
+        }
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {

@@ -31,11 +31,29 @@ pub struct Rect {
     pub color: Rgb,
 }
 
+/// An icon from the built-in symbols font (prompts, file listings, status bars).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Symbol {
+    pub col: usize,
+    pub c: char,
+    pub color: Rgb,
+    /// The next cell is blank, so the icon can have its natural size.
+    pub roomy: bool,
+}
+
+/// Whether `c` is one of the icons Nerd Fonts adds in private-use code points.
+fn is_symbol(c: char) -> bool {
+    matches!(c as u32,
+        0xE000..=0xE00A | 0xE0A0..=0xE0AF | 0xE0C0..=0xE0D7 | 0xE200..=0xE2A9 | 0xE300..=0xE3E3 | 0xE5FA..=0xE8EF
+        | 0xEA60..=0xEC1E | 0xED00..=0xF2FF | 0xF300..=0xF533 | 0x23FB..=0x23FE | 0x2B58 | 0xF0001..=0xF1AF0)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RowFrame {
     pub backgrounds: Vec<Rect>,
-    /// Box-drawing/block characters drawn procedurally (see [`crate::boxdraw`]).
+    /// Characters drawn as geometry (see [`crate::boxdraw`]).
     pub glyphs: Vec<(usize, char, Rgb)>,
+    pub symbols: Vec<Symbol>,
     pub segments: Vec<Segment>,
     pub overlines: Vec<Rect>,
 }
@@ -237,6 +255,10 @@ pub fn build(term: &Term, opts: &FrameOptions) -> Frame {
             if crate::boxdraw::is_builtin(cell.c) {
                 rf.glyphs.push((col, cell.c, fg));
                 text.push(' ');
+            } else if is_symbol(cell.c) {
+                let next = row.cells.get(col + 1).copied().unwrap_or(blank);
+                rf.symbols.push(Symbol { col, c: cell.c, color: fg, roomy: col + 1 < cols && next.c == ' ' });
+                text.push(' ');
             } else {
                 text.push(if cell.c == '\0' { ' ' } else { cell.c });
             }
@@ -319,6 +341,15 @@ mod tests {
         // The block cursor (col 5) splits the run.
         assert_eq!(segs[0].runs[0].0, 5);
         assert_eq!(f.rows[0].backgrounds, [Rect { col: 5, width: 1, color: t.cursor_color() }]);
+    }
+
+    #[test]
+    fn icons_are_drawn_apart_from_the_text() {
+        let t = term("\u{f07b} src\u{e718}x", 12, 1);
+        let f = build(&t, &opts());
+        let icons: Vec<_> = f.rows[0].symbols.iter().map(|s| (s.col, s.c, s.roomy)).collect();
+        assert_eq!(icons, [(0, '\u{f07b}', true), (5, '\u{e718}', false)]);
+        assert!(f.rows[0].segments[0].text.starts_with("  src x"), "{:?}", f.rows[0].segments);
     }
 
     #[test]

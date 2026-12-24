@@ -8,9 +8,12 @@ use crate::color::{Rgb, Theme, parse_spec};
 use crate::graphics::{Graphics, Image, Placement, Sixel};
 use crate::parser::{Params, Parser, Perform};
 use crate::util::{base64_decode, percent_decode, sanitize_text};
+use blocks::Blocks;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub mod blocks;
 
 /// Hard limits that keep hostile or buggy programs from exhausting memory.
 pub mod limits {
@@ -21,8 +24,13 @@ pub mod limits {
     pub const MAX_KITTY_KBD_STACK: usize = 16;
     pub const MAX_CLIPBOARD_BYTES: usize = 1 << 20;
     pub const MAX_URI_BYTES: usize = 2048;
-    pub const MAX_EXT_ENTRIES: usize = 4096;
+    /// Distinct hyperlinks and underline colors alive at once.
+    pub const MAX_EXT_ENTRIES: usize = 16_384;
     pub const MAX_DCS_BYTES: usize = 4096;
+    pub const MAX_CWD_CHARS: usize = 4096;
+    /// Command blocks remembered; older prompts can still be jumped to.
+    pub const MAX_COMMANDS: usize = 2048;
+    pub const MAX_COMMAND_CHARS: usize = 4096;
     pub const DEFAULT_SCROLLBACK: usize = 10_000;
 }
 
@@ -36,13 +44,41 @@ pub enum Event {
         target: char,
         data: String,
     },
-    /// OSC 7 working directory.
+    /// The working directory changed (OSC 7 and friends); see also [`Term::cwd_host`].
     Cwd(String),
     /// OSC 9 / OSC 777 desktop notification.
     Notify {
         title: String,
         body: String,
     },
+    /// The shell shows a new prompt (OSC 133). Not sent when it redraws the same one.
+    Prompt,
+    /// A command block started running; look it up with [`Term::command`].
+    CommandStarted {
+        id: u32,
+    },
+    CommandFinished {
+        id: u32,
+    },
+    /// OSC 9;4 progress changed; `None` when it's over.
+    Progress(Option<Progress>),
+}
+
+/// What a program says about its progress (OSC 9;4, from ConEmu and Windows Terminal).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Progress {
+    pub state: ProgressState,
+    /// 0..=100. Meaningless while [`ProgressState::Indeterminate`].
+    pub percent: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProgressState {
+    Normal,
+    Error,
+    Indeterminate,
+    /// Paused, or going on with warnings.
+    Warning,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -98,6 +134,16 @@ pub struct Modes {
     pub color_scheme_updates: bool,
     /// DECLRMM (mode 69): left/right margins are enabled.
     pub lr_margins: bool,
+    /// 2027: emoji sequences take the width of what they look like. On by default; off,
+    /// every character counts by itself, like `wcwidth`.
+    pub grapheme_clusters: bool,
+    /// 2048: size changes are also reported in-band.
+    pub resize_reports: bool,
+    /// 9001: keys are sent as Windows console input records (ConPTY asks for it).
+    pub win32_input: bool,
+    /// xterm's modifyOtherKeys (`CSI > 4 ; n m`), 0 to 2. What vim and tmux use to tell
+    /// Shift+Enter from Enter.
+    pub modify_other_keys: u8,
 }
 
 impl Default for Modes {
@@ -121,6 +167,10 @@ impl Default for Modes {
             mouse_encoding: MouseEncoding::X10,
             color_scheme_updates: false,
             lr_margins: false,
+            grapheme_clusters: true,
+            resize_reports: false,
+            win32_input: false,
+            modify_other_keys: 0,
         }
     }
 }
@@ -198,13 +248,20 @@ struct Cursor {
     single_shift: Option<u8>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct SavedCursor {
     cursor: Cursor,
     origin: bool,
     autowrap: bool,
     hyperlink: Option<u16>,
     ul_color: Option<Color>,
+}
+
+impl Default for SavedCursor {
+    /// What DECRC restores when nothing was saved.
+    fn default() -> Self {
+        Self { cursor: Cursor::default(), origin: false, autowrap: true, hyperlink: None, ul_color: None }
+    }
 }
 
 /// A hyperlink from OSC 8.
@@ -229,19 +286,49 @@ enum DcsKind {
     Ignore,
 }
 
+type Rows = VecDeque<Row>;
+
+const EXT_SWEEP_MIN: usize = 1024;
+
 pub struct Term {
     parser: Parser,
     s: State,
+}
+
+/// Columns a character takes. `None` from the table is a C1 control encoded as UTF-8:
+/// nothing to show, and nothing to act on.
+#[inline]
+fn char_width(c: char) -> usize {
+    match c {
+        // Latin letters and box drawing, most of the non-ASCII text in a terminal.
+        ' '..='~' | '\u{ae}'..='\u{2ff}' | '\u{2500}'..='\u{259f}' => 1,
+        c => c.width().unwrap_or(0),
+    }
+}
+
+const ZWJ: char = '\u{200d}';
+/// Asks for the emoji look of the character before it.
+const VS16: char = '\u{fe0f}';
+/// The first character that can join the one before it without a zero-width joiner.
+const JOINS_ALONE: char = '\u{1f1e6}';
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
+}
+
+/// Skin tones.
+fn is_emoji_modifier(c: char) -> bool {
+    ('\u{1f3fb}'..='\u{1f3ff}').contains(&c)
 }
 
 /// Everything except the parser, so the parser can drive it as `Perform`.
 struct State {
     cols: usize,
     rows: usize,
-    screen: VecDeque<Row>,
+    screen: Rows,
     /// The non-active buffer (primary while on alt screen and vice versa).
-    other: VecDeque<Row>,
-    scrollback: VecDeque<Row>,
+    other: Rows,
+    scrollback: Rows,
     scrollback_limit: usize,
     /// Rows ever dropped from the front of scrollback. Makes line ids stable.
     evicted: u64,
@@ -255,6 +342,10 @@ struct State {
     tabs: Vec<bool>,
     modes: Modes,
     cursor_shape: CursorShape,
+    /// Shape and blink when no program asks for something else.
+    default_cursor: (CursorShape, bool),
+    /// A program chose the current cursor style (DECSCUSR).
+    cursor_styled: bool,
     /// Kitty keyboard protocol flag stacks for [primary, alt].
     kitty_kbd: [Vec<u8>; 2],
     title: String,
@@ -266,9 +357,19 @@ struct State {
     cursor_override: Option<Rgb>,
     ext: Vec<Ext>,
     ext_index: HashMap<Ext, u16>,
+    /// Entries of `ext` that nothing on screen or in the scrollback uses anymore.
+    ext_free: Vec<u16>,
+    /// Size at which `ext` is swept for unused entries.
+    ext_sweep_at: usize,
+    /// New entries to go without another sweep, after one that hardly freed anything.
+    ext_sweep_wait: usize,
     hyperlink: Option<u16>,
     ul_color: Option<Color>,
     cwd: Option<String>,
+    cwd_host: Option<String>,
+    progress: Option<Progress>,
+    blocks: Blocks,
+    now_ms: u64,
     output: Vec<u8>,
     events: Vec<Event>,
     dcs: Option<DcsKind>,
@@ -280,17 +381,21 @@ struct State {
     line_remap: Vec<usize>,
     dcs_buf: Vec<u8>,
     last_char: Option<char>,
+    /// Lowest character that may join the previous one in an emoji: [`JOINS_ALONE`], or
+    /// anything right after a zero-width joiner. One comparison on the hot path.
+    joins_from: char,
     display_offset: usize,
     cell_px: (u16, u16),
     dirty: bool,
 }
 
-fn blank_screen(cols: usize, rows: usize) -> VecDeque<Row> {
+fn blank_screen(cols: usize, rows: usize) -> Rows {
     (0..rows).map(|_| Row::new(cols, Cell::default())).collect()
 }
 
-fn default_tabs(cols: usize) -> Vec<bool> {
-    (0..cols).map(|i| i % 8 == 0 && i != 0).collect()
+/// Tab stops for the widest possible screen, so custom ones survive a resize.
+fn default_tabs() -> Vec<bool> {
+    (0..limits::MAX_COLS).map(|i| i % 8 == 0 && i != 0).collect()
 }
 
 impl Term {
@@ -317,9 +422,11 @@ impl Term {
                 scroll_bottom: rows - 1,
                 left: 0,
                 right: cols - 1,
-                tabs: default_tabs(cols),
+                tabs: default_tabs(),
                 modes: Modes::default(),
                 cursor_shape: CursorShape::Block,
+                default_cursor: (CursorShape::Block, false),
+                cursor_styled: false,
                 kitty_kbd: Default::default(),
                 title: String::new(),
                 title_stack: Vec::new(),
@@ -330,9 +437,16 @@ impl Term {
                 cursor_override: None,
                 ext: vec![Ext::default()],
                 ext_index: HashMap::new(),
+                ext_free: Vec::new(),
+                ext_sweep_at: EXT_SWEEP_MIN,
+                ext_sweep_wait: 0,
                 hyperlink: None,
                 ul_color: None,
                 cwd: None,
+                cwd_host: None,
+                progress: None,
+                blocks: Blocks::default(),
+                now_ms: 0,
                 output: Vec::new(),
                 events: Vec::new(),
                 dcs: None,
@@ -343,6 +457,7 @@ impl Term {
                 line_remap: Vec::new(),
                 dcs_buf: Vec::new(),
                 last_char: None,
+                joins_from: JOINS_ALONE,
                 display_offset: 0,
                 cell_px: (8, 16),
                 dirty: true,
@@ -360,6 +475,7 @@ impl Term {
         if !self.s.graphics.placements.is_empty() {
             self.s.graphics.prune(self.s.evicted);
         }
+        self.s.prune_blocks();
         // Keep the viewport anchored on the same content while the user is scrolled back.
         if self.s.display_offset > 0 {
             let grown = (self.s.scrollback.len() as u64 + self.s.evicted).saturating_sub(sb_before);
@@ -377,10 +493,10 @@ impl Term {
         self.s.rows
     }
     /// The active screen (not including scrollback).
-    pub fn screen(&self) -> &VecDeque<Row> {
+    pub fn screen(&self) -> &Rows {
         &self.s.screen
     }
-    pub fn scrollback(&self) -> &VecDeque<Row> {
+    pub fn scrollback(&self) -> &Rows {
         &self.s.scrollback
     }
     pub fn scrollback_limit(&self) -> usize {
@@ -405,6 +521,13 @@ impl Term {
         let idx = id.checked_sub(self.s.evicted)? as usize;
         let sb = self.s.scrollback.len();
         if idx < sb { self.s.scrollback.get(idx) } else { self.s.screen.get(idx - sb) }
+    }
+
+    /// Whether the text of a line goes on in the next one (soft wrap).
+    pub fn continues(&self, line: u64) -> bool {
+        // The scrollback leads to the primary screen, not to the one of a full-screen program.
+        let cut = self.s.modes.alt_screen && line + 1 == self.s.first_screen_line();
+        !cut && self.line(line).is_some_and(|r| r.wrapped)
     }
 
     /// Stable id range `[first, end)` of all lines in memory.
@@ -454,7 +577,7 @@ impl Term {
         let total = sb + self.s.rows;
         let is_prompt = |i: usize| {
             let r = if i < sb { &self.s.scrollback[i] } else { &self.s.screen[i - sb] };
-            r.mark == Mark::PromptStart
+            r.is_prompt_start()
         };
         let found = if up { (0..top).rev().find(|&i| is_prompt(i)) } else { (top + 1..total).find(|&i| is_prompt(i)) };
         if let Some(i) = found {
@@ -489,8 +612,29 @@ impl Term {
     pub fn title(&self) -> &str {
         &self.s.title
     }
+    /// Working directory of the foreground program, as last reported by it. A Windows path
+    /// starts with its drive letter ("C:/Users/x").
     pub fn cwd(&self) -> Option<&str> {
         self.s.cwd.as_deref()
+    }
+    /// The host [`Term::cwd`] is on, as the shell calls it. Anything but this machine's name
+    /// or "localhost" means the directory is remote (ssh). `None` if the shell didn't say.
+    pub fn cwd_host(&self) -> Option<&str> {
+        self.s.cwd_host.as_deref()
+    }
+    /// Progress reported by the running program (OSC 9;4).
+    pub fn progress(&self) -> Option<Progress> {
+        self.s.progress
+    }
+
+    /// Cursor style to use when the program doesn't ask for one: at startup, after a reset
+    /// and for DECSCUSR 0.
+    pub fn set_default_cursor(&mut self, shape: CursorShape, blink: bool) {
+        self.s.default_cursor = (shape, blink);
+        if !self.s.cursor_styled {
+            self.s.reset_cursor_style();
+        }
+        self.s.dirty = true;
     }
 
     /// Current kitty keyboard protocol flags.
@@ -611,6 +755,65 @@ impl Term {
         }
     }
 
+    // ---- clearing, on the user's behalf ----
+
+    /// Forget the scrollback, keeping the screen (like ED 3).
+    pub fn clear_history(&mut self) {
+        self.s.clear_history();
+        self.s.prune_blocks();
+        self.s.graphics.prune(self.s.evicted);
+        self.s.dirty = true;
+    }
+
+    /// Clear everything. With `keep_prompt`, what the shell is showing now stays and moves
+    /// to the top: its prompt, however many rows it takes, or just the cursor's line when
+    /// there is no shell integration or a command is running. The program doesn't notice,
+    /// except behind ConPTY, which keeps a screen of its own that has to be cleared too. On
+    /// the alternate screen only the scrollback goes: the rest belongs to the program.
+    pub fn clear_screen_and_history(&mut self, keep_prompt: bool) {
+        let s = &mut self.s;
+        if s.modes.alt_screen {
+            return self.clear_history();
+        }
+        let base = s.first_screen_line();
+        let mut top = s.cursor.row;
+        while keep_prompt && top > 0 && s.screen[top - 1].wrapped {
+            top -= 1;
+        }
+        if keep_prompt && self.at_prompt() {
+            let prompt = self.commands().next_back().map_or(0, |b| b.prompt.saturating_sub(base) as usize);
+            top = top.min(prompt);
+        }
+        let s = &mut self.s;
+        s.clear_history();
+        if keep_prompt {
+            // Rows that go away take their line ids with them: the ones that stay keep theirs.
+            s.screen.rotate_left(top);
+            for r in s.screen.range_mut(s.rows - top..) {
+                r.reset(s.cols, Cell::default());
+            }
+            s.evicted += top as u64;
+            s.cursor.row -= top;
+        } else {
+            for r in &mut s.screen {
+                r.reset(s.cols, Cell::default());
+            }
+            s.erase_marks(0, s.rows);
+            s.graphics.placements.retain(|p| p.alt_screen);
+            s.cursor.row = 0;
+            s.cursor.col = 0;
+            s.cursor.pending_wrap = false;
+        }
+        s.prune_blocks();
+        s.graphics.prune(s.evicted);
+        s.dirty = true;
+    }
+
+    /// Nothing but blanks on the screen.
+    pub fn screen_is_blank(&self) -> bool {
+        self.s.screen.iter().all(|r| r.cells[..r.dirty_end()].iter().all(|c| c.c == ' '))
+    }
+
     // ---- resize & reflow ----
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
@@ -632,6 +835,7 @@ impl Term {
         };
 
         let evicted_before = s.evicted;
+        let first_block = s.blocks.unpin(evicted_before);
         let (pr, pcol) = s.reflow(&mut primary, pc.row, pc.col, cols, rows);
         // Re-anchor primary-screen images to their rewrapped lines; full-screen
         // (alt screen) programs redraw their images on SIGWINCH anyway.
@@ -681,10 +885,14 @@ impl Term {
         s.scroll_bottom = rows - 1;
         s.left = 0;
         s.right = cols - 1;
-        s.tabs = default_tabs(cols);
         for sv in &mut s.saved {
             sv.cursor.row = sv.cursor.row.min(rows - 1);
             sv.cursor.col = sv.cursor.col.min(cols - 1);
+        }
+        s.repair_blocks(first_block);
+        s.prune_blocks();
+        if s.modes.resize_reports {
+            s.report_size();
         }
         s.dirty = true;
     }
@@ -715,11 +923,13 @@ impl State {
         self.palette_override.get(&i).copied().unwrap_or(self.theme.palette[i as usize])
     }
 
-    fn push_scrollback(&mut self, mut row: Row) {
+    /// Append a compact row (see [`Row::compact`]) to the history. Every row that leaves the
+    /// screen this way uses up a line id, even if it isn't kept.
+    fn push_scrollback(&mut self, row: Row) {
         if self.scrollback_limit == 0 {
+            self.evicted += 1;
             return;
         }
-        row.compact();
         if self.scrollback.len() >= self.scrollback_limit {
             self.scrollback.pop_front();
             self.evicted += 1;
@@ -733,9 +943,10 @@ impl State {
         self.modes.lr_margins && (self.left > 0 || self.right + 1 < self.cols)
     }
 
-    /// Scroll only the columns between the margins (rows `top..=bot`). Never feeds scrollback.
-    fn scroll_rect(&mut self, n: usize, up: bool) {
-        let (top, bot, l, r) = (self.scroll_top, self.scroll_bottom, self.left, self.right + 1);
+    /// Scroll only the columns between the margins, from row `top` to the end of the scroll
+    /// region. Never feeds scrollback.
+    fn scroll_rect(&mut self, top: usize, n: usize, up: bool) {
+        let (bot, l, r) = (self.scroll_bottom, self.left, self.right + 1);
         let n = n.min(bot - top + 1);
         let blank = self.blank();
         if up {
@@ -760,13 +971,16 @@ impl State {
     }
 
     fn scroll_up(&mut self, n: usize) {
+        self.scroll_up_from(self.scroll_top, n, self.scroll_top == 0 && !self.modes.alt_screen);
+    }
+
+    fn scroll_up_from(&mut self, top: usize, n: usize, to_history: bool) {
         if self.margins_active() {
-            return self.scroll_rect(n, true);
+            return self.scroll_rect(top, n, true);
         }
-        let (top, bot) = (self.scroll_top, self.scroll_bottom);
+        let bot = self.scroll_bottom;
         let n = n.min(bot - top + 1);
         let full = top == 0 && bot == self.rows - 1;
-        let to_history = top == 0 && !self.modes.alt_screen;
         let blank = self.blank();
         for _ in 0..n {
             let mut old = if full {
@@ -777,13 +991,7 @@ impl State {
             if to_history {
                 // History gets an exact-size copy; the full-width row is reused below, so
                 // a new line costs one small allocation and clears only what was written.
-                let len = old.trimmed_len();
-                let copy = Row::from_cells(
-                    old.cells[..len].to_vec(),
-                    old.wrapped,
-                    std::mem::take(&mut old.combining),
-                    old.mark,
-                );
+                let copy = old.take_history();
                 self.push_scrollback(copy);
             }
             old.reset(self.cols, blank);
@@ -793,13 +1001,22 @@ impl State {
                 self.screen.insert(bot, old);
             }
         }
+        // Lines that go into the history keep their ids, and so do the ones that follow
+        // them; only the rows below the region (apt's progress bar) get new ones.
+        if !to_history || self.screen.range(bot + 1..).any(|r| !r.marks().is_empty()) {
+            self.sync_blocks();
+        }
     }
 
     fn scroll_down(&mut self, n: usize) {
+        self.scroll_down_from(self.scroll_top, n);
+    }
+
+    fn scroll_down_from(&mut self, top: usize, n: usize) {
         if self.margins_active() {
-            return self.scroll_rect(n, false);
+            return self.scroll_rect(top, n, false);
         }
-        let (top, bot) = (self.scroll_top, self.scroll_bottom);
+        let bot = self.scroll_bottom;
         let n = n.min(bot - top + 1);
         let blank = self.blank();
         for _ in 0..n {
@@ -807,6 +1024,7 @@ impl State {
             row.reset(self.cols, blank);
             self.screen.insert(top, row);
         }
+        self.sync_blocks();
     }
 
     fn linefeed(&mut self) {
@@ -840,6 +1058,93 @@ impl State {
         self.cursor.pending_wrap = false;
     }
 
+    /// Column just past the area the cursor's line wraps at.
+    fn line_end(&self) -> usize {
+        let c = self.cursor.col;
+        if self.margins_active() && (self.left..=self.right).contains(&c) { self.right + 1 } else { self.cols }
+    }
+
+    /// Column of the character printed just before the cursor (its first half if wide).
+    fn previous_char(&self) -> Option<usize> {
+        let col = if self.cursor.pending_wrap { self.cursor.col } else { self.cursor.col.checked_sub(1)? };
+        Some(if self.screen[self.cursor.row].is_paired_spacer(col) { col - 1 } else { col })
+    }
+
+    /// Attach a zero-width character to the one before it.
+    fn print_zero_width(&mut self, c: char) {
+        let Some(col) = self.previous_char() else { return };
+        self.joins_from = if c == ZWJ { '\0' } else { JOINS_ALONE };
+        let row = &mut self.screen[self.cursor.row];
+        row.push_combining(col, c);
+        // VS16 asks for the emoji look, which is two cells wide.
+        let base = row.cells[col];
+        if c == VS16
+            && !base.attrs.has(flags::WIDE)
+            && self.modes.grapheme_clusters
+            && String::from_iter([base.c, c]).width() == 2
+        {
+            self.widen(col);
+        }
+    }
+
+    /// Make `c` part of the emoji before the cursor, if together they form a single one
+    /// (ZWJ sequences, skin tones, flags).
+    #[cold]
+    fn join_cluster(&mut self, c: char) -> bool {
+        let after_zwj = std::mem::replace(&mut self.joins_from, JOINS_ALONE) != JOINS_ALONE;
+        let alone = is_regional_indicator(c) || is_emoji_modifier(c);
+        if !(after_zwj || alone) || !self.modes.grapheme_clusters {
+            return false;
+        }
+        let Some(col) = self.previous_char() else { return false };
+        let row = &self.screen[self.cursor.row];
+        let base = row.cells[col];
+        let wide = base.attrs.has(flags::WIDE);
+        let mut cluster = String::from(base.c);
+        cluster.push_str(row.combining_at(col).unwrap_or(""));
+        let joins = if is_regional_indicator(c) {
+            // Two letters make a flag; a third one starts the next. There must be room.
+            is_regional_indicator(base.c) && !wide && cluster.chars().count() == 1 && col + 2 <= self.line_end()
+        } else {
+            // A narrow one ("♀") only counts as an emoji with the VS16 that is about to come.
+            let part = if char_width(c) == 1 { String::from_iter([c, VS16]) } else { c.to_string() };
+            let apart = cluster.width() + part.width();
+            cluster.push_str(&part);
+            cluster.width() < apart
+        };
+        if joins {
+            self.screen[self.cursor.row].push_combining(col, c);
+            if !wide {
+                self.widen(col);
+            }
+        }
+        joins
+    }
+
+    /// Turn the narrow character just printed at `col` into a wide one. In the last column
+    /// it stays narrow: moving it to the next line now would surprise the program more.
+    fn widen(&mut self, col: usize) {
+        let end = self.line_end();
+        if col + 2 > end {
+            return;
+        }
+        let (blank, margins, insert) = (Cell::default(), self.margins_active(), self.modes.insert);
+        let row = &mut self.screen[self.cursor.row];
+        if insert && margins {
+            row.insert_blanks_in(col + 1, 1, end, blank);
+        } else if insert {
+            row.insert_blanks(col + 1, 1, blank);
+        } else if row.cells[col + 1].attrs.has(flags::WIDE) && col + 2 < row.len() {
+            row.set(col + 2, blank);
+        }
+        let attrs = row.cells[col].attrs;
+        row.cells[col].attrs.flags |= flags::WIDE;
+        let spacer = Attrs { flags: (attrs.flags & !flags::COMBINING) | flags::WIDE_SPACER, ..attrs };
+        row.set(col + 1, Cell { c: ' ', attrs: spacer });
+        self.cursor.pending_wrap = col + 2 >= end;
+        self.cursor.col = (col + 2).min(end - 1);
+    }
+
     fn erase(&mut self, row: usize, from: usize, to: usize) {
         let blank = self.blank();
         let r = &mut self.screen[row];
@@ -859,30 +1164,66 @@ impl State {
         if e == Ext::default() {
             return 0;
         }
-        if let Some(&i) = self.ext_index.get(&e) {
-            return i;
-        }
-        if self.ext.len() >= limits::MAX_EXT_ENTRIES {
-            return 0;
-        }
-        let i = self.ext.len() as u16;
-        self.ext.push(e.clone());
-        self.ext_index.insert(e, i);
-        i
+        self.alloc_ext(e).unwrap_or(0)
     }
 
     fn intern_link(&mut self, link: Hyperlink) -> Option<u16> {
-        let e = Ext { link: Some(Arc::new(link)), underline_color: None };
+        self.alloc_ext(Ext { link: Some(Arc::new(link)), underline_color: None })
+    }
+
+    /// The table entry for `e`, or `None` when there's no room left.
+    fn alloc_ext(&mut self, e: Ext) -> Option<u16> {
         if let Some(&i) = self.ext_index.get(&e) {
             return Some(i);
         }
-        if self.ext.len() >= limits::MAX_EXT_ENTRIES {
-            return None;
+        if self.ext_free.is_empty() && self.ext.len() >= self.ext_sweep_at {
+            match self.ext_sweep_wait.checked_sub(1) {
+                Some(n) => self.ext_sweep_wait = n,
+                None => self.sweep_ext(),
+            }
         }
-        let i = self.ext.len() as u16;
-        self.ext.push(e.clone());
+        let i = match self.ext_free.pop() {
+            Some(i) => {
+                self.ext[i as usize] = e.clone();
+                i
+            }
+            None if self.ext.len() < limits::MAX_EXT_ENTRIES => {
+                self.ext.push(e.clone());
+                (self.ext.len() - 1) as u16
+            }
+            None => return None,
+        };
         self.ext_index.insert(e, i);
         Some(i)
+    }
+
+    /// Free the entries no cell uses anymore, so that a long session full of hyperlinks
+    /// never runs out. Reads every cell in memory, but only once per many new entries.
+    fn sweep_ext(&mut self) {
+        let mut used = vec![false; self.ext.len()];
+        used[0] = true;
+        for r in self.screen.iter().chain(&self.other).chain(&self.scrollback) {
+            for c in &r.cells[..r.dirty_end()] {
+                used[c.attrs.ext as usize] = true;
+            }
+        }
+        for c in [&self.cursor, &self.saved[0].cursor, &self.saved[1].cursor] {
+            used[c.attrs.ext as usize] = true;
+        }
+        for i in [self.hyperlink, self.saved[0].hyperlink, self.saved[1].hyperlink].into_iter().flatten() {
+            used[i as usize] = true;
+        }
+        for (i, _) in used.iter().enumerate().filter(|(_, u)| !**u) {
+            let e = std::mem::take(&mut self.ext[i]);
+            if self.ext_index.remove(&e).is_some() {
+                self.ext_free.push(i as u16);
+            }
+        }
+        let live = self.ext.len() - self.ext_free.len();
+        self.ext_sweep_at = (live * 2).clamp(EXT_SWEEP_MIN, limits::MAX_EXT_ENTRIES);
+        if self.ext.len() >= self.ext_sweep_at && self.ext_free.len() < EXT_SWEEP_MIN / 2 {
+            self.ext_sweep_wait = EXT_SWEEP_MIN;
+        }
     }
 
     fn refresh_ext(&mut self) {
@@ -988,13 +1329,13 @@ impl State {
         self.cursor = Cursor::default();
         self.saved = Default::default();
         self.modes = Modes::default();
-        self.cursor_shape = CursorShape::Block;
+        self.reset_cursor_style();
         self.kitty_kbd = Default::default();
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
         self.left = 0;
         self.right = cols - 1;
-        self.tabs = default_tabs(cols);
+        self.tabs = default_tabs();
         self.palette_override.clear();
         self.fg_override = None;
         self.bg_override = None;
@@ -1004,6 +1345,63 @@ impl State {
         self.title_stack.clear();
         self.last_char = None;
         self.display_offset = 0;
+        self.set_progress(None);
+        // A running command (this may be `reset`) goes on from the top.
+        self.erase_marks(0, rows);
+    }
+
+    fn reset_cursor_style(&mut self) {
+        (self.cursor_shape, self.modes.cursor_blink) = self.default_cursor;
+        self.cursor_styled = false;
+    }
+
+    fn clear_history(&mut self) {
+        self.evicted += self.scrollback.len() as u64;
+        self.scrollback.clear();
+        self.scrollback.shrink_to_fit();
+        self.display_offset = 0;
+    }
+
+    fn set_progress(&mut self, p: Option<Progress>) {
+        if self.progress != p {
+            self.progress = p;
+            self.events.push(Event::Progress(p));
+        }
+    }
+
+    /// OSC 9;4;state;percent. A missing state clears it; states other than "normal" keep
+    /// the last percentage when they don't bring one (like Windows Terminal).
+    fn osc_progress(&mut self, args: &[&[u8]]) {
+        let num = |i: usize| args.get(i).filter(|a| !a.is_empty()).map_or(Some(0), |a| parse_u16(a));
+        let (Some(state), Some(percent)) = (num(0), num(1)) else { return };
+        let percent = percent.min(100) as u8;
+        let last = self.progress.map_or(0, |p| p.percent);
+        let kept = if percent > 0 { percent } else { last };
+        self.set_progress(match state {
+            0 => None,
+            1 => Some(Progress { state: ProgressState::Normal, percent }),
+            2 => Some(Progress { state: ProgressState::Error, percent: kept }),
+            3 => Some(Progress { state: ProgressState::Indeterminate, percent: last }),
+            4 => Some(Progress { state: ProgressState::Warning, percent: kept }),
+            _ => return,
+        });
+    }
+
+    fn set_cwd(&mut self, path: &str, host: Option<&str>) {
+        let path = sanitize_text(path, limits::MAX_CWD_CHARS);
+        let host = host.map(|h| sanitize_text(h, 255)).filter(|h| !h.is_empty());
+        if path.is_empty() || (self.cwd.as_ref() == Some(&path) && self.cwd_host == host) {
+            return;
+        }
+        self.cwd = Some(path.clone());
+        self.cwd_host = host;
+        self.events.push(Event::Cwd(path));
+    }
+
+    /// Mode 2048: `CSI 48 ; rows ; cols ; height ; width t`.
+    fn report_size(&mut self) {
+        let (w, h) = (self.cell_px.0 as usize * self.cols, self.cell_px.1 as usize * self.rows);
+        self.output.extend_from_slice(format!("\x1b[48;{};{};{h};{w}t", self.rows, self.cols).as_bytes());
     }
 
     fn soft_reset(&mut self) {
@@ -1027,6 +1425,7 @@ impl State {
         self.hyperlink = None;
         self.ul_color = None;
         self.saved = Default::default();
+        self.reset_cursor_style();
     }
 
     // ---- reflow ----
@@ -1034,12 +1433,14 @@ impl State {
     /// Rewrap `screen` + scrollback to `cols`×`rows`. Returns the new cursor (row, col).
     fn reflow(
         &mut self,
-        screen: &mut VecDeque<Row>,
+        screen: &mut Rows,
         cur_row: usize,
         cur_col: usize,
         cols: usize,
         rows: usize,
     ) -> (usize, usize) {
+        // The blocks were unpinned by the caller; their marks get their new line ids here.
+        let first_line = self.evicted;
         let sb_len = self.scrollback.len();
         let mut all: Vec<Row> = self.scrollback.drain(..).chain(screen.drain(..)).collect();
         let cursor_abs = sb_len + cur_row;
@@ -1051,14 +1452,16 @@ impl State {
         self.line_remap.clear();
         self.line_remap.resize(all.len(), 0);
         let mut members: Vec<(usize, usize)> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
         let mut i = 0;
         let mut cells: Vec<Cell> = Vec::new();
         let mut combining: Vec<(usize, Box<str>)> = Vec::new();
+        let mut marks: Vec<(usize, Mark)> = Vec::new();
         while i < all.len() {
             cells.clear();
             combining.clear();
+            marks.clear();
             let mut cursor_off = None;
-            let mark = all[i].mark;
             members.clear();
             loop {
                 let r = &mut all[i];
@@ -1068,6 +1471,7 @@ impl State {
                 if i == cursor_abs {
                     cursor_off = Some(base + cur_col);
                 }
+                marks.extend(r.marks().iter().map(|m| (base + m.col as usize, *m)));
                 for (c, s) in r.combining.drain(..) {
                     if (c as usize) < take {
                         combining.push((base + c as usize, s));
@@ -1089,7 +1493,9 @@ impl State {
 
             let first_out = out.len();
             let mut row = Row::new(0, Cell::default());
-            row.mark = mark;
+            // Column where each new row starts in `cells`, to place the marks.
+            starts.clear();
+            starts.push(0);
             let mut col = 0usize;
             let mut ci = 0usize;
             let mut k = 0;
@@ -1113,6 +1519,7 @@ impl State {
                     row.wrapped = true;
                     row.mark_dirty();
                     out.push(std::mem::replace(&mut row, Row::new(0, Cell::default())));
+                    starts.push(k);
                     col = 0;
                 }
                 if cursor_off == Some(k) {
@@ -1147,6 +1554,12 @@ impl State {
             row.cells.resize(cols, Cell::default());
             row.mark_dirty();
             out.push(row);
+            for &(off, mut m) in &marks {
+                let r = starts.partition_point(|s| *s <= off) - 1;
+                m.col = (off - starts[r]).min(cols) as u16;
+                out[first_out + r].set_mark(m);
+                self.blocks.pin(0, m, first_line + (first_out + r) as u64);
+            }
             let last_out = out.len() - 1;
             for &(old, base) in &members {
                 self.line_remap[old] = (first_out + base / cols).min(last_out);
@@ -1163,7 +1576,8 @@ impl State {
         }
         let mut it = out.into_iter();
         for _ in 0..start {
-            let row = it.next().expect("row");
+            let mut row = it.next().expect("row");
+            row.compact();
             self.push_scrollback(row);
         }
         screen.extend(it.take(rows));
@@ -1235,7 +1649,15 @@ impl State {
             }
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.synchronized = on,
+            2027 => self.modes.grapheme_clusters = on,
             2031 => self.modes.color_scheme_updates = on,
+            2048 => {
+                self.modes.resize_reports = on;
+                if on {
+                    self.report_size();
+                }
+            }
+            9001 => self.modes.win32_input = on,
             69 => {
                 self.modes.lr_margins = on;
                 if !on {
@@ -1289,7 +1711,10 @@ impl State {
             1048 => 2,
             2004 => b(m.bracketed_paste),
             2026 => b(m.synchronized),
+            2027 => b(m.grapheme_clusters),
             2031 => b(m.color_scheme_updates),
+            2048 => b(m.resize_reports),
+            9001 => b(m.win32_input),
             69 => b(m.lr_margins),
             _ => 0,
         }
@@ -1428,11 +1853,18 @@ impl State {
             Color::Default => {}
             Color::Indexed(i) if i < 8 => p.push((base + i as u16).to_string()),
             Color::Indexed(i) if i < 16 => p.push((base + 60 + i as u16 - 8).to_string()),
-            Color::Indexed(i) => p.push(format!("{};5;{}", base + 8, i)),
-            Color::Rgb(r, g, b) => p.push(format!("{};2;{};{};{}", base + 8, r, g, b)),
+            // With colons, like xterm: a program (neovim) splitting the reply at semicolons
+            // must get one whole attribute per part.
+            Color::Indexed(i) => p.push(format!("{}:5:{}", base + 8, i)),
+            Color::Rgb(r, g, b) => p.push(format!("{}:2:{}:{}:{}", base + 8, r, g, b)),
         };
         color(a.fg, 30, &mut p);
         color(a.bg, 40, &mut p);
+        match self.ul_color {
+            Some(Color::Indexed(i)) => p.push(format!("58:5:{i}")),
+            Some(Color::Rgb(r, g, b)) => p.push(format!("58:2:{r}:{g}:{b}")),
+            _ => {}
+        }
         p.join(";")
     }
 
@@ -1475,7 +1907,14 @@ impl State {
                         Some(b"Smulx") => Some("\x1b[4:%p1%dm"),
                         Some(b"Setulc") => Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m"),
                         Some(b"Ss") => Some("\x1b[%p1%d q"),
-                        Some(b"Se") => Some("\x1b[2 q"),
+                        Some(b"Se") => Some("\x1b[0 q"),
+                        Some(b"Ms") => Some("\x1b]52;%p1%s;%p2%s\x07"),
+                        Some(b"Cs") => Some("\x1b]12;%p1%s\x07"),
+                        Some(b"Cr") => Some("\x1b]112\x07"),
+                        Some(b"setrgbf") => Some("\x1b[38:2:%p1%d:%p2%d:%p3%dm"),
+                        Some(b"setrgbb") => Some("\x1b[48:2:%p1%d:%p2%d:%p3%dm"),
+                        // fish pushes the screen into the scrollback with it on Ctrl+L.
+                        Some(b"indn") => Some("\x1b[%p1%dS"),
                         Some(b"Sync") => Some("\x1b[?2026%?%p1%{1}%-%tl%eh%;"),
                         _ => None,
                     };
@@ -1534,6 +1973,32 @@ impl State {
             }
         }
     }
+}
+
+/// Path and host of an OSC 7 report: a `file://` URL, kitty's `kitty-shell-cwd://` (the same
+/// without percent-encoding) or a plain path.
+fn parse_cwd(uri: &[u8]) -> (String, Option<String>) {
+    let (rest, encoded) = if let Some(r) = uri.strip_prefix(b"file://") {
+        (r, true)
+    } else if let Some(r) = uri.strip_prefix(b"kitty-shell-cwd://") {
+        (r, false)
+    } else {
+        return (String::from_utf8_lossy(uri).into_owned(), None);
+    };
+    let is_drive = |p: &[u8]| {
+        p.len() >= 2 && p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p.get(2), None | Some(b'/' | b'\\'))
+    };
+    // `file://C:/x` lacks a slash, but everybody can tell what it means.
+    let slash = if is_drive(rest) { Some(0) } else { rest.iter().position(|&b| b == b'/') };
+    let (host, path) = rest.split_at(slash.unwrap_or(rest.len()));
+    let path = if encoded { percent_decode(path) } else { path.to_vec() };
+    // A drive letter comes after the slash that starts every URL path.
+    let path = match path.strip_prefix(b"/") {
+        Some(p) if is_drive(p) => p,
+        _ if path.is_empty() => b"/",
+        _ => &path,
+    };
+    (String::from_utf8_lossy(path).into_owned(), Some(String::from_utf8_lossy(host).into_owned()))
 }
 
 fn parse_ext_color(v: &[u16], colon: bool) -> Option<Color> {
@@ -1616,6 +2081,7 @@ impl Perform for State {
             }
         }
         self.last_char = Some(s[s.len() - 1] as char);
+        self.joins_from = JOINS_ALONE;
     }
 
     #[inline]
@@ -1626,18 +2092,13 @@ impl Perform for State {
         };
         let c = if cs == Charset::Ascii { c } else { cs.map(c) };
 
-        let width = if (c as u32) < 0x7f { 1 } else { c.width().unwrap_or(0) };
+        let width = char_width(c);
         if width == 0 {
-            // Zero-width: attach to the previous cell.
-            let mut col = if self.cursor.pending_wrap { self.cursor.col } else { self.cursor.col.saturating_sub(1) };
-            if !self.cursor.pending_wrap && self.cursor.col == 0 {
-                return;
-            }
-            let row = &mut self.screen[self.cursor.row];
-            if row.is_paired_spacer(col) {
-                col -= 1;
-            }
-            row.push_combining(col, c);
+            return if !c.is_control() {
+                self.print_zero_width(c)
+            };
+        }
+        if c >= self.joins_from && self.join_cluster(c) {
             return;
         }
 
@@ -1711,13 +2172,12 @@ impl Perform for State {
 
     fn execute(&mut self, byte: u8) {
         match byte {
-            0x07 => self.events.push(Event::Bell),
+            // One is as good as a thousand (`cat` of a binary).
+            0x07 if self.events.last() != Some(&Event::Bell) => self.events.push(Event::Bell),
             0x08 => {
-                if self.cursor.pending_wrap {
-                    self.cursor.pending_wrap = false;
-                } else {
-                    self.cursor.col = self.cursor.col.saturating_sub(1);
-                }
+                let min = if self.modes.lr_margins && self.cursor.col >= self.left { self.left } else { 0 };
+                self.cursor.col = self.cursor.col.saturating_sub(1).max(min);
+                self.cursor.pending_wrap = false;
             }
             0x09 => {
                 let mut c = self.cursor.col + 1;
@@ -1817,36 +2277,41 @@ impl Perform for State {
             }
             ([], b'J') | ([b'?'], b'J') => match p0(0) {
                 0 => {
-                    self.erase(row, col, cols);
+                    if !self.cursor.pending_wrap {
+                        self.erase(row, col, cols);
+                    }
                     for r in row + 1..self.rows {
                         self.erase(r, 0, cols);
                     }
+                    self.erase_marks(if col == 0 { row } else { row + 1 }, self.rows);
                 }
                 1 => {
                     for r in 0..row {
                         self.erase(r, 0, cols);
                     }
                     self.erase(row, 0, col + 1);
+                    self.erase_marks(0, row);
                 }
                 2 => {
                     for r in 0..self.rows {
                         self.erase(r, 0, cols);
                     }
+                    self.erase_marks(0, self.rows);
                     let top = self.evicted + self.scrollback.len() as u64;
                     let alt = self.modes.alt_screen;
                     self.graphics.placements.retain(|p| p.alt_screen != alt || p.line + (p.rows as u64) <= top);
                 }
                 3 => {
-                    self.evicted += self.scrollback.len() as u64;
+                    self.clear_history();
                     let first = self.evicted;
                     self.graphics.placements.retain(|p| p.line >= first);
-                    self.scrollback.clear();
-                    self.scrollback.shrink_to_fit();
-                    self.display_offset = 0;
                 }
                 _ => {}
             },
             ([], b'K') | ([b'?'], b'K') => match p0(0) {
+                // The cursor is past the last column while a wrap is pending. Erasing "to the
+                // right" would eat the character just printed (`grep --color` does this).
+                0 if self.cursor.pending_wrap => {}
                 0 => self.erase(row, col, cols),
                 1 => self.erase(row, 0, col + 1),
                 2 => self.erase(row, 0, cols),
@@ -1859,18 +2324,12 @@ impl Perform for State {
                 if self.margins_active() && (col < self.left || col > self.right) {
                     return;
                 }
-                let saved_top = self.scroll_top;
-                self.scroll_top = row;
                 if action == b'L' {
-                    self.scroll_down(p0(1));
+                    self.scroll_down_from(row, p0(1));
                 } else {
                     // Deleting lines inside the screen never feeds scrollback.
-                    let alt = self.modes.alt_screen;
-                    self.modes.alt_screen = true;
-                    self.scroll_up(p0(1));
-                    self.modes.alt_screen = alt;
+                    self.scroll_up_from(row, p0(1), false);
                 }
-                self.scroll_top = saved_top;
                 self.cursor.col = if self.modes.lr_margins { self.left } else { 0 };
                 self.cursor.pending_wrap = false;
             }
@@ -1984,6 +2443,13 @@ impl Perform for State {
             }
             // DA2
             ([b'>'], b'c') if p0(0) == 0 => self.output.extend_from_slice(b"\x1b[>1;10;0c"),
+            // XTMODKEYS and XTQMODKEYS, only for modifyOtherKeys.
+            ([b'>'], b'm') if p0(0) == 4 => self.modes.modify_other_keys = params.get(1, 0).min(2) as u8,
+            ([b'>'], b'm') if params.is_empty() => self.modes.modify_other_keys = 0,
+            ([b'>'], b'n') if p0(0) == 4 => self.modes.modify_other_keys = 0,
+            ([b'?'], b'm') if p0(0) == 4 => {
+                self.output.extend_from_slice(format!("\x1b[>4;{}m", self.modes.modify_other_keys).as_bytes());
+            }
             // DA3
             ([b'='], b'c') if p0(0) == 0 => self.output.extend_from_slice(b"\x1bP!|00000000\x1b\\"),
             // XTVERSION
@@ -2000,13 +2466,16 @@ impl Perform for State {
                 _ => {}
             },
             ([b' '], b'q') => {
-                let n = p0(0);
-                self.cursor_shape = match n {
+                let shape = match p0(0) {
+                    0 => return self.reset_cursor_style(),
+                    1 | 2 => CursorShape::Block,
                     3 | 4 => CursorShape::Underline,
                     5 | 6 => CursorShape::Bar,
-                    _ => CursorShape::Block,
+                    _ => return,
                 };
-                self.modes.cursor_blink = n == 0 || n % 2 == 1;
+                self.cursor_shape = shape;
+                self.modes.cursor_blink = p0(0) % 2 == 1;
+                self.cursor_styled = true;
             }
             ([b'!'], b'p') => self.soft_reset(),
             ([], b't') => match p0(0) {
@@ -2099,6 +2568,7 @@ impl Perform for State {
                 for r in &mut self.screen {
                     r.reset(self.cols, Cell { c: 'E', attrs: Attrs::default() });
                 }
+                self.erase_marks(0, self.rows);
                 self.scroll_top = 0;
                 self.scroll_bottom = self.rows - 1;
                 self.goto(0, 0);
@@ -2142,16 +2612,8 @@ impl Perform for State {
                 }
             }
             7 => {
-                if let Some(uri) = rest.first() {
-                    let uri = String::from_utf8_lossy(&percent_decode(uri)).into_owned();
-                    let path = uri
-                        .strip_prefix("file://")
-                        .map(|p| p.find('/').map_or("/", |i| &p[i..]).to_string())
-                        .unwrap_or(uri);
-                    let path = sanitize_text(&path, 4096);
-                    self.cwd = Some(path.clone());
-                    self.events.push(Event::Cwd(path));
-                }
+                let (path, host) = parse_cwd(&rest.join(&b';'));
+                self.set_cwd(&path, host.as_deref());
             }
             8 => {
                 // OSC 8 ; params ; uri
@@ -2162,18 +2624,28 @@ impl Perform for State {
                     let id = rest.first().and_then(|p| {
                         p.split(|&b| b == b':')
                             .find_map(|kv| kv.strip_prefix(b"id="))
-                            .map(|v| String::from_utf8_lossy(v).into_owned())
+                            .map(|v| sanitize_text(&String::from_utf8_lossy(v), 256))
                     });
                     let uri = sanitize_text(&String::from_utf8_lossy(&uri), limits::MAX_URI_BYTES);
                     self.hyperlink = self.intern_link(Hyperlink { id, uri });
                 }
                 self.refresh_ext();
             }
+            // ConEmu's extensions share the number with notifications: `9 ; <1 to 12> ; …`.
+            9 if rest.len() > 1 && rest[0].len() <= 2 && parse_u16(rest[0]).is_some_and(|n| (1..=12).contains(&n)) => {
+                match rest[0] {
+                    b"4" => self.osc_progress(&rest[1..]),
+                    b"9" => {
+                        let path = rest[1..].join(&b';');
+                        let path = path.strip_prefix(b"\"").and_then(|p| p.strip_suffix(b"\"")).unwrap_or(&path);
+                        self.set_cwd(&String::from_utf8_lossy(path), None);
+                    }
+                    _ => {}
+                }
+            }
             9 => {
-                // OSC 9;4 is a progress report (ConEmu), not a notification.
-                let body = rest.iter().map(|p| String::from_utf8_lossy(p)).collect::<Vec<_>>().join(";");
-                if !body.starts_with("4;") && !body.is_empty() {
-                    let body = sanitize_text(&body, 1024);
+                let body = sanitize_text(&String::from_utf8_lossy(&rest.join(&b';')), 1024);
+                if !body.is_empty() {
                     self.events.push(Event::Notify { title: String::new(), body });
                 }
             }
@@ -2205,20 +2677,8 @@ impl Perform for State {
             110 => self.fg_override = None,
             111 => self.bg_override = None,
             112 => self.cursor_override = None,
-            133 => {
-                let row = self.cursor.row;
-                let mark = match rest.first().and_then(|p| p.first()) {
-                    Some(b'A') => Mark::PromptStart,
-                    Some(b'B') => Mark::CommandStart,
-                    Some(b'C') => Mark::OutputStart,
-                    Some(b'D') => {
-                        let code = rest.get(1).and_then(|c| std::str::from_utf8(c).ok()?.parse().ok()).unwrap_or(0);
-                        Mark::CommandEnd(code)
-                    }
-                    _ => return,
-                };
-                self.screen[row].mark = mark;
-            }
+            133 => self.osc_shell(rest, false),
+            633 => self.osc_shell(rest, true),
             777 if rest.first() == Some(&&b"notify"[..]) => {
                 let title = rest.get(1).map(|t| sanitize_text(&String::from_utf8_lossy(t), 256)).unwrap_or_default();
                 let body = rest.get(2..).map(|b| b.join(&b';')).unwrap_or_default();
@@ -2305,6 +2765,18 @@ impl Perform for State {
         self.apc.clear();
         if self.apc.capacity() > 1 << 20 {
             self.apc = Vec::new();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_shortcuts_agree_with_the_table() {
+        for c in '\0'..=char::MAX {
+            assert_eq!(char_width(c), c.width().unwrap_or(0), "{c:?}");
         }
     }
 }

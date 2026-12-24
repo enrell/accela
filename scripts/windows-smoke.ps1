@@ -1,0 +1,95 @@
+# Runs the real app on a real Windows desktop and checks that it works: a window opens, the
+# shell inside runs a command, a second launch opens a tab in the same process, idling costs
+# nothing, and it closes cleanly. Saves screenshots for a person to look at.
+param(
+    [Parameter(Mandatory)] [string] $Exe,
+    [string] $Out = 'smoke'
+)
+$ErrorActionPreference = 'Stop'
+$Exe = (Resolve-Path $Exe).Path
+New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
+$home_ = Join-Path $env:TEMP "accela-smoke-$PID"
+New-Item -ItemType Directory -Force $home_ | Out-Null
+$env:ACCELA_STATE_DIR = $home_
+$env:ACCELA_CONFIG = Join-Path $home_ 'config'
+$env:ACCELA_INSTANCE = "smoke-$PID"
+Set-Content $env:ACCELA_CONFIG "cursor_blink = false`nconfirm_close = false"
+
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Native {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+[Native]::SetProcessDPIAware() | Out-Null
+
+function Save-Screen($name) {
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $bmp.Save((Join-Path $Out "$name.png"))
+    $g.Dispose(); $bmp.Dispose()
+}
+function Wait-For($what, $seconds, [scriptblock] $cond) {
+    $end = (Get-Date).AddSeconds($seconds)
+    while (-not (& $cond)) {
+        if ((Get-Date) -gt $end) { Save-Screen 'failure'; throw "timed out waiting for $what" }
+        Start-Sleep -Milliseconds 100
+    }
+    Write-Host "ok: $what"
+}
+function Send-Keys($keys) {
+    [Native]::SetForegroundWindow($app.MainWindowHandle) | Out-Null
+    Start-Sleep -Milliseconds 200
+    [System.Windows.Forms.SendKeys]::SendWait($keys)
+}
+
+$app = Start-Process $Exe -PassThru -RedirectStandardError (Join-Path $Out 'stderr.txt')
+try {
+    Wait-For 'a window' 30 { $app.Refresh(); if ($app.HasExited) { throw "exited with $($app.ExitCode)" }; $app.MainWindowHandle -ne 0 }
+    Wait-For 'the shell' 30 { Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object Name -match 'pwsh|powershell|cmd' }
+    Start-Sleep 4
+    Save-Screen '1-start'
+
+    # Typed into the window, run by the shell, observed from outside.
+    $proof = Join-Path $home_ 'proof.txt'
+    Send-Keys "echo hello > `"$proof`"{ENTER}"
+    Wait-For 'typing to reach the shell' 20 { Test-Path $proof }
+
+    # A second launch hands over to the first and leaves.
+    $second = Start-Process $Exe -PassThru -ArgumentList '-d', 'C:\Windows'
+    Wait-For 'the second launch to leave' 15 { $second.HasExited }
+    Wait-For 'its tab' 15 { @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object Name -match 'pwsh|powershell|cmd').Count -ge 2 }
+    Start-Sleep 3
+    Save-Screen '2-two-tabs'
+
+    Send-Keys '^+p'
+    Start-Sleep 1
+    Save-Screen '3-palette'
+    Send-Keys '{ESC}'
+
+    # Idle means idle.
+    Start-Sleep 2
+    $app.Refresh(); $before = $app.TotalProcessorTime.TotalMilliseconds
+    Start-Sleep 5
+    $app.Refresh(); $cpu = ($app.TotalProcessorTime.TotalMilliseconds - $before) / 5000 * 100
+    $mb = [math]::Round($app.WorkingSet64 / 1MB)
+    Write-Host ("idle: {0:n2}% of a core, {1} MB working set, {2} MB private" -f $cpu, $mb, [math]::Round($app.PrivateMemorySize64 / 1MB))
+    if ($cpu -gt 2) { throw "an idle window used $cpu% of a core" }
+
+    # WM_CLOSE, what the close button and Alt+F4 send.
+    [Native]::PostMessage($app.MainWindowHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    Wait-For 'a clean exit' 15 { $app.HasExited }
+    if (-not (Test-Path (Join-Path $home_ 'session.json'))) { throw 'the session was not saved' }
+    Write-Host 'ok: session saved'
+} finally {
+    if (-not $app.HasExited) { $app.Kill() }
+    Get-Content (Join-Path $Out 'stderr.txt') -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $home_ -ErrorAction SilentlyContinue
+}

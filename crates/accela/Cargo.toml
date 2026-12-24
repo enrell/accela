@@ -7,12 +7,19 @@ license.workspace = true
 [dependencies]
 accela-vt = { path = "../accela-vt" }
 accela-pty = { path = "../accela-pty" }
-gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit"] }
+accela-sys = { path = "../accela-sys" }
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "x11", "font-kit"] }
 async-channel = "2"
 # Already in the build through gpui; used to decode inline images (kitty/sixel).
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 # Headless window/test platform for driving the real Workspace in tests.
-gpui = { version = "0.2.2", default-features = false, features = ["wayland", "font-kit", "test-support"] }
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "x11", "font-kit", "test-support"] }

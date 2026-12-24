@@ -1,84 +1,216 @@
 //! accela: a fast GPU terminal.
 
+// Release builds on Windows are GUI programs: no console window behind ours.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod assets;
 mod bindings;
 mod boxdraw;
+mod chrome;
 mod config;
 mod frame;
+mod fuzzy;
+#[cfg(test)]
+mod gui_tests;
 mod images;
 mod keymap;
+mod menu;
+mod palette;
 mod panes;
-mod view;
+mod session;
+mod settings;
+mod sidebar;
+mod skin;
+mod tabs;
+mod terminal;
+mod text_field;
+mod themes;
+mod ui;
 mod workspace;
 
-use config::Config;
-use gpui::{App, AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use accela_sys::profiles::Profile;
+use accela_sys::{ipc, notify, watch};
+use config::{Config, Decorations, LaunchMode};
+use gpui::{
+    App, AppContext, Application, Bounds, TitlebarOptions, Window, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowHandle, WindowOptions, point, px, size,
+};
+use session::WindowState;
+use std::path::Path;
 use std::sync::Arc;
-use workspace::Workspace;
+use workspace::{Start, Workspace};
+
+gpui::actions!(accela, [CloseWindow]);
 
 /// Environment variables accela sets for itself that shells must not inherit.
 pub static PRIVATE_ENV: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
 
-/// What a new window runs.
+/// Windows application id; also names our toasts.
+const APP_ID: &str = "enrell.accela";
+
+/// What a new tab runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Launch {
-    /// Program and arguments (`-e`); `None` means the shell.
+    /// Program and arguments (`-e`); `None` means a shell.
     pub command: Option<Vec<String>>,
+    /// Which shell; `None` is the default one.
+    pub profile: Option<Profile>,
     pub cwd: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Options {
+    launch: Launch,
+    /// Where to open when accela is already running; `None` follows the config.
+    mode: Option<LaunchMode>,
+    profile: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 enum Cli {
-    Run(Launch),
-    Version,
-    Help,
+    Run(Options),
+    /// Print something and leave.
+    Print(String),
 }
 
 const HELP: &str = "\
 accela — a fast GPU terminal
 
-usage: accela [-d DIR] [-e PROGRAM [ARGS...]]
+usage: accela [options] [DIR] [-e PROGRAM [ARGS...]]
 
-  -e, --command PROGRAM ARGS...   run PROGRAM instead of the shell (must be last)
-  -d, --working-directory DIR     start in DIR
-  -V, --version                   print version
-  -h, --help                      print this help
+  DIR, -d, --working-directory DIR   start in DIR
+  -e, --command PROGRAM ARGS...      run PROGRAM instead of the shell (must be last)
+  -p, --profile NAME                 use this shell (see --list-profiles)
+      --tab, --window                where to open if accela is already running
+      --new-process                  don't talk to a running accela
+      --list-profiles                shells found on this machine
+      --list-themes                  built-in themes
+      --list-actions                 actions for `bind`, with their shortcuts
+      --default-config               print a commented config file
+  -V, --version                      print version
+  -h, --help                         print this help
 
-config: $XDG_CONFIG_HOME/accela/config (or $ACCELA_CONFIG)";
+config: ~/.config/accela/config, or %APPDATA%\\accela\\config on Windows (or $ACCELA_CONFIG)";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
-    let mut launch = Launch::default();
+    let mut o = Options::default();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-V" | "--version" => return Ok(Cli::Version),
-            "-h" | "--help" => return Ok(Cli::Help),
-            "-d" | "--working-directory" => launch.cwd = Some(it.next().ok_or("missing directory after -d")?),
+            "-V" | "--version" => return Ok(Cli::Print(format!("accela {}", env!("CARGO_PKG_VERSION")))),
+            "-h" | "--help" => return Ok(Cli::Print(HELP.into())),
+            "--default-config" => return Ok(Cli::Print(config::template())),
+            "--list-themes" => {
+                let kind = |dark| if dark { "dark" } else { "light" };
+                let lines = themes::THEMES.iter().map(|t| format!("{:<22} {:<5}  {}", t.id, kind(t.dark), t.name));
+                return Ok(Cli::Print(lines.collect::<Vec<_>>().join("\n")));
+            }
+            "--list-actions" => {
+                let b = config::load().0.bindings;
+                let keys = |a| b.chords(a).iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", ");
+                let lines =
+                    bindings::ACTIONS.iter().map(|i| format!("{:<18} {:<44} {}", i.name, i.title, keys(i.action)));
+                return Ok(Cli::Print(lines.collect::<Vec<_>>().join("\n")));
+            }
+            "--list-profiles" => {
+                let mut state = app::AppState::new(config::load().0, vec![]);
+                state.profiles = Arc::new(accela_sys::profiles::discover());
+                let lines = state.all_profiles().into_iter();
+                let lines =
+                    lines.map(|p| format!("{:<28} {} {}", p.name, p.program, p.args.join(" ")).trim_end().to_string());
+                return Ok(Cli::Print(lines.collect::<Vec<_>>().join("\n")));
+            }
+            "-d" | "--working-directory" => o.launch.cwd = Some(it.next().ok_or("missing directory after -d")?),
+            "-p" | "--profile" => o.profile = Some(it.next().ok_or("missing name after -p")?),
+            "--tab" => o.mode = Some(LaunchMode::Tab),
+            "--window" => o.mode = Some(LaunchMode::Window),
+            "--new-process" => o.mode = Some(LaunchMode::Process),
             "-e" | "--command" => {
                 let rest: Vec<String> = it.by_ref().collect();
                 if rest.is_empty() {
                     return Err("missing program after -e".into());
                 }
-                launch.command = Some(rest);
+                o.launch.command = Some(rest);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other if other.starts_with('-') => return Err(format!("unknown argument: {other}")),
+            // `accela ~/project`, and what "Open in accela" passes.
+            dir if o.launch.cwd.is_none() => o.launch.cwd = Some(dir.to_string()),
+            other => return Err(format!("unexpected argument: {other}")),
         }
     }
-    Ok(Cli::Run(launch))
+    Ok(Cli::Run(o))
+}
+
+/// Make a directory given on the command line absolute, as seen from `base`.
+fn resolve_dir(dir: &str, base: Option<&str>) -> String {
+    let path = Path::new(dir);
+    match base {
+        Some(b) if path.is_relative() => Path::new(b).join(path).to_string_lossy().into_owned(),
+        _ => dir.to_string(),
+    }
 }
 
 /// Open a new terminal window.
-pub fn open_window(config: Arc<Config>, launch: Launch, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(960.0), px(600.0)), cx);
+pub fn open_window(start: Start, cx: &mut App) -> Option<WindowHandle<Workspace>> {
+    let config = app::config(cx);
+    let mut bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1080.0), px(680.0)), cx));
+    if let Start::Restore(WindowState { bounds: Some([x, y, w, h]), maximized, .. }) = &start {
+        let b = Bounds::new(point(px(*x), px(*y)), size(px(*w), px(*h)));
+        // The monitor it was on may be gone.
+        let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
+        let b = if visible { b } else { Bounds::centered(None, b.size, cx) };
+        bounds = if *maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) };
+    }
+    let system = config.decorations == Decorations::System;
     let opened = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             app_id: Some("accela".into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some("accela".into()),
+                appears_transparent: !system,
+                traffic_light_position: None,
+            }),
+            window_decorations: Some(if system { WindowDecorations::Server } else { WindowDecorations::Client }),
+            window_background: match (config.opacity < 1.0, config.blur) {
+                (false, _) if cfg!(windows) || system => WindowBackgroundAppearance::Opaque,
+                (true, true) => WindowBackgroundAppearance::Blurred,
+                // Our own rounded corners and shadow need transparency around them.
+                _ => WindowBackgroundAppearance::Transparent,
+            },
+            window_min_size: Some(size(px(360.0), px(240.0))),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| Workspace::new(config, launch, window, cx)),
+        move |window, cx| {
+            follow_appearance(window, cx);
+            cx.new(|cx| Workspace::new(start, window, cx))
+        },
     );
-    if let Err(e) = opened {
-        eprintln!("accela: cannot open window: {e}");
+    opened.map_err(|e| eprintln!("accela: cannot open window: {e}")).ok()
+}
+
+/// Match the system's light or dark mode (for `theme = light:…, dark:…`).
+pub fn follow_appearance(window: &mut Window, cx: &mut App) {
+    let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    cx.defer(move |cx| app::set_dark(cx, dark));
+}
+
+/// Open a text file with whatever the system uses for text.
+pub fn open_in_editor(path: &Path) {
+    use std::process::{Command, Stdio};
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("notepad.exe");
+        c.arg(path);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+    match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => eprintln!("accela: cannot open {}: {e}", path.display()),
     }
 }
 
@@ -138,46 +270,223 @@ fn gpu_vendors() -> Vec<u32> {
     v
 }
 
-fn main() {
+/// GPU choice for our own renderer. Programs started in the terminal must see the user's
+/// real environment, so the variables are taken out of theirs.
+fn select_gpu(config: &Config) {
+    if cfg!(windows) {
+        let name = match config.gpu {
+            config::Gpu::Auto => "integrated",
+            config::Gpu::Discrete => "discrete",
+            config::Gpu::Any => "any",
+        };
+        if std::env::var_os("ACCELA_GPU").is_none() {
+            // SAFETY: still single-threaded: nothing has spawned a thread yet.
+            unsafe { std::env::set_var("ACCELA_GPU", name) };
+            let _ = PRIVATE_ENV.set(vec!["ACCELA_GPU"]);
+        }
+        return;
+    }
     let user_configured =
         ["VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DRIVERS_SELECT", "VK_ICD_FILENAMES", "VK_DRIVER_FILES"]
             .iter()
             .any(|v| std::env::var_os(v).is_some());
-    let config = config::load();
-    let nvidia = std::path::Path::new("/dev/nvidia0").exists();
+    let nvidia = Path::new("/dev/nvidia0").exists();
     if let Some(filter) = vulkan_driver_filter(user_configured, &gpu_vendors(), nvidia, config.gpu) {
-        // SAFETY: still single-threaded: nothing has spawned a thread yet.
+        // SAFETY: as above.
         unsafe { std::env::set_var("VK_LOADER_DRIVERS_SELECT", filter) };
-        // Only for our own renderer: programs started in the terminal must see the
-        // user's real environment.
         let _ = PRIVATE_ENV.set(vec!["VK_LOADER_DRIVERS_SELECT"]);
     }
-    let launch = match parse_args(std::env::args().skip(1)) {
-        Ok(Cli::Run(l)) => l,
-        Ok(Cli::Version) => {
-            println!("accela {}", env!("CARGO_PKG_VERSION"));
-            return;
+}
+
+/// Hand the request to an accela that's already running. True if it took it.
+fn forward(args: &[String]) -> bool {
+    let env = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+    let env = env.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    let cwd = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
+    match ipc::send(&ipc::Message { args: args.to_vec(), cwd, env }) {
+        Ok(Some(ipc::Reply::Ok)) => true,
+        Ok(Some(ipc::Reply::Refused(why))) => {
+            eprintln!("accela: {why}");
+            false
         }
-        Ok(Cli::Help) => {
-            println!("{HELP}");
-            return;
-        }
+        Ok(None) => false,
         Err(e) => {
-            eprintln!("accela: {e}\n\n{HELP}");
+            eprintln!("accela: the running accela did not answer: {e}");
+            false
+        }
+    }
+}
+
+/// Open what another launch of accela asked for.
+fn open_request(msg: ipc::Message, cx: &mut App) {
+    let Ok(Cli::Run(mut o)) = parse_args(msg.args) else { return };
+    o.launch.cwd = match &o.launch.cwd {
+        Some(d) => Some(resolve_dir(d, msg.cwd.as_deref())),
+        None => msg.cwd,
+    };
+    o.launch.profile = o.profile.as_deref().and_then(|name| find_profile(name, cx));
+    let mode = o.mode.unwrap_or(app::config(cx).launch);
+    let window = cx.active_window().or_else(|| cx.windows().first().copied());
+    let workspace = window.and_then(|w| w.downcast::<Workspace>()).filter(|_| mode != LaunchMode::Window);
+    let taken = workspace.is_some_and(|w| {
+        let launch = o.launch.clone();
+        w.update(cx, |ws, window, cx| ws.open_launch(launch, window, cx)).is_ok()
+    });
+    if !taken {
+        open_window(Start::Fresh(o.launch), cx);
+    }
+    cx.activate(true);
+}
+
+fn find_profile(name: &str, cx: &App) -> Option<Profile> {
+    let wanted = name.to_lowercase();
+    let all = app::state(cx).all_profiles();
+    let exact = all.iter().position(|p| p.id == name || p.name.to_lowercase() == wanted);
+    let i = exact.or_else(|| all.iter().position(|p| p.name.to_lowercase().contains(&wanted)));
+    if i.is_none() {
+        eprintln!("accela: no shell called {name}; see accela --list-profiles");
+    }
+    Some(all[i?].clone())
+}
+
+fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
+    assets::load_fonts(cx);
+    let mut state = app::AppState::new(config, warnings);
+    state.session = session::load();
+    // A window opened to run one command must not replace the saved session.
+    state.persist = o.launch.command.is_none();
+    if state.config.shell_integration
+        && let Some(dir) = accela_sys::paths::state_dir()
+    {
+        match accela_sys::integration::prepare(&dir) {
+            Ok(dir) => state.integration = Some(dir),
+            Err(e) => eprintln!("accela: shell integration: {e}"),
+        }
+    }
+    state.profiles = Arc::new(accela_sys::profiles::discover());
+    cx.set_global(state);
+    notify::init("accela", APP_ID, None);
+
+    cx.on_window_closed(|cx| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+    cx.on_app_quit(|cx| {
+        app::save_session_now(cx);
+        async {}
+    })
+    .detach();
+
+    let mut launch = o.launch;
+    launch.cwd = launch.cwd.map(|d| {
+        let base = std::env::current_dir().ok().map(|b| b.to_string_lossy().into_owned());
+        resolve_dir(&d, base.as_deref())
+    });
+    launch.profile = o.profile.as_deref().and_then(|name| find_profile(name, cx));
+    let saved = app::state(cx).session.windows.clone();
+    let restore = app::state(cx).persist && app::config(cx).restore_session && !saved.is_empty();
+    let asked = launch != Launch::default();
+    if restore {
+        for w in saved {
+            open_window(Start::Restore(w), cx);
+        }
+        // `accela ~/project` with a saved session: bring it back and add the new tab.
+        if asked && let Some(w) = cx.windows().last().and_then(|w| w.downcast::<Workspace>()) {
+            let _ = w.update(cx, |ws, window, cx| ws.open_launch(launch, window, cx));
+        }
+    } else {
+        launch.cwd = launch.cwd.or_else(start_dir);
+        open_window(Start::Fresh(launch), cx);
+    }
+    cx.activate(true);
+    listen(cx);
+    watch_config(cx);
+}
+
+/// Where the first tab starts: the directory accela was run from, unless a launcher or
+/// the installer left us somewhere meaningless.
+fn start_dir() -> Option<String> {
+    let home = accela_sys::paths::home_dir()?;
+    let cwd = std::env::current_dir().ok();
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let useless = |d: &Path| {
+        d.parent().is_none() || Some(d) == exe.as_deref() || d.ends_with("System32") || d.ends_with("system32")
+    };
+    let dir = cwd.filter(|d| !useless(d)).unwrap_or(home);
+    Some(dir.to_string_lossy().into_owned())
+}
+
+/// Accept requests from later launches. The server blocks on its own thread.
+fn listen(cx: &mut App) {
+    if app::config(cx).launch == LaunchMode::Process {
+        return;
+    }
+    let (tx, rx) = async_channel::unbounded();
+    let server = ipc::serve(move |msg| match tx.send_blocking(msg) {
+        Ok(()) => ipc::Reply::Ok,
+        Err(_) => ipc::Reply::Refused("shutting down".into()),
+    });
+    let server = match server {
+        Ok(Some(s)) => s,
+        // Another accela got there first; this one just doesn't take requests.
+        Ok(None) => return,
+        Err(e) => return eprintln!("accela: single instance: {e}"),
+    };
+    cx.spawn(async move |cx| {
+        let _server = server;
+        while let Ok(msg) = rx.recv().await {
+            let _ = cx.update(|cx| open_request(msg, cx));
+        }
+    })
+    .detach();
+}
+
+/// Apply the config file whenever it's saved.
+fn watch_config(cx: &mut App) {
+    let Some(path) = config::config_path() else { return };
+    let (tx, rx) = async_channel::bounded(1);
+    let watcher = watch::watch_file(&path, move || {
+        let _ = tx.try_send(());
+    });
+    // The directory may not exist yet: nothing to watch until accela creates the file.
+    let Ok(watcher) = watcher else { return };
+    cx.spawn(async move |cx| {
+        let _watcher = watcher;
+        while rx.recv().await.is_ok() {
+            let _ = cx.update(app::reload);
+        }
+    })
+    .detach();
+}
+
+/// Release builds have no console on Windows; borrow the one we were started from.
+fn print(text: &str) {
+    accela_sys::console::attach_parent();
+    println!("{text}");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let options = match parse_args(args.iter().cloned()) {
+        Ok(Cli::Run(o)) => o,
+        Ok(Cli::Print(text)) => return print(&text),
+        Err(e) => {
+            print(&format!("accela: {e}\n\n{HELP}"));
             std::process::exit(2);
         }
     };
-    let config = Arc::new(config);
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        open_window(config, launch, cx);
-        cx.activate(true);
-    });
+    let (config, warnings) = config::load();
+    for w in &warnings {
+        eprintln!("accela: config: {w}");
+    }
+    let mode = options.mode.unwrap_or(config.launch);
+    if mode != LaunchMode::Process && forward(&args) {
+        return;
+    }
+    select_gpu(&config);
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| run(options, config, warnings, cx));
 }
 
 #[cfg(test)]
@@ -208,17 +517,28 @@ mod tests {
 
     #[test]
     fn cli() {
-        assert_eq!(args(&[]), Ok(Cli::Run(Launch::default())));
-        assert_eq!(args(&["-V"]), Ok(Cli::Version));
-        assert_eq!(
-            args(&["-d", "/tmp", "-e", "htop", "-d", "x"]),
-            Ok(Cli::Run(Launch {
-                command: Some(vec!["htop".into(), "-d".into(), "x".into()]),
-                cwd: Some("/tmp".into())
-            }))
-        );
-        assert!(args(&["-e"]).is_err());
-        assert!(args(&["-d"]).is_err());
-        assert!(args(&["--bogus"]).is_err());
+        assert_eq!(args(&[]), Ok(Cli::Run(Options::default())));
+        let launch = Launch {
+            command: Some(vec!["htop".into(), "-d".into(), "x".into()]),
+            cwd: Some("/tmp".into()),
+            profile: None,
+        };
+        let expected = Options { launch, mode: Some(LaunchMode::Window), profile: Some("fish".into()) };
+        assert_eq!(args(&["--window", "-p", "fish", "/tmp", "-e", "htop", "-d", "x"]), Ok(Cli::Run(expected)));
+        for bad in [&["-e"][..], &["-d"], &["-p"], &["--bogus"], &["/a", "/b"]] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+        for info in ["-V", "--help", "--list-themes", "--list-actions", "--default-config"] {
+            assert!(matches!(args(&[info]), Ok(Cli::Print(t)) if !t.is_empty()), "{info}");
+        }
+    }
+
+    #[test]
+    fn directories_resolve_against_the_caller() {
+        assert_eq!(resolve_dir("/abs", Some("/home/me")), "/abs");
+        assert_eq!(resolve_dir("proj", None), "proj");
+        if cfg!(unix) {
+            assert_eq!(resolve_dir("proj", Some("/home/me")), "/home/me/proj");
+        }
     }
 }

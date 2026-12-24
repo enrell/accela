@@ -1,4 +1,6 @@
 use std::{
+    ffi::c_void,
+    ptr::NonNull,
     thread::{ThreadId, current},
     time::Duration,
 };
@@ -7,11 +9,12 @@ use async_task::Runnable;
 use flume::Sender;
 use util::ResultExt;
 use windows::{
-    System::Threading::{
-        ThreadPool, ThreadPoolTimer, TimerElapsedHandler, WorkItemHandler, WorkItemPriority,
-    },
     Win32::{
-        Foundation::{LPARAM, WPARAM},
+        Foundation::{FILETIME, LPARAM, WPARAM},
+        System::Threading::{
+            CloseThreadpoolTimer, CreateThreadpoolTimer, PTP_CALLBACK_INSTANCE, PTP_TIMER,
+            SetThreadpoolTimer, TrySubmitThreadpoolCallback,
+        },
         UI::WindowsAndMessaging::PostMessageW,
     },
 };
@@ -44,26 +47,59 @@ impl WindowsDispatcher {
         }
     }
 
+    // accela patch: the Win32 thread pool instead of the WinRT one, which is built on it. It
+    // needs no COM activation, exists everywhere (Wine has no WinRT timers), and when it
+    // fails the task still runs: dropping it would panic whoever awaits it.
     fn dispatch_on_threadpool(&self, runnable: Runnable) {
-        let handler = {
-            let mut task_wrapper = Some(runnable);
-            WorkItemHandler::new(move |_| {
-                task_wrapper.take().unwrap().run();
-                Ok(())
-            })
+        let context = runnable.into_raw();
+        let submitted = unsafe {
+            TrySubmitThreadpoolCallback(Some(run_work), Some(context.as_ptr().cast()), None)
         };
-        ThreadPool::RunWithPriorityAsync(&handler, WorkItemPriority::High).log_err();
+        if let Err(error) = submitted {
+            log::error!("thread pool: {error}");
+            let runnable = unsafe { Runnable::<()>::from_raw(context) };
+            std::thread::spawn(move || runnable.run());
+        }
     }
 
     fn dispatch_on_threadpool_after(&self, runnable: Runnable, duration: Duration) {
-        let handler = {
-            let mut task_wrapper = Some(runnable);
-            TimerElapsedHandler::new(move |_| {
-                task_wrapper.take().unwrap().run();
-                Ok(())
-            })
-        };
-        ThreadPoolTimer::CreateTimer(&handler, duration.into()).log_err();
+        let context = runnable.into_raw();
+        match unsafe {
+            CreateThreadpoolTimer(Some(run_timer), Some(context.as_ptr().cast()), None)
+        } {
+            Ok(timer) => {
+                // Negative means relative to now, in units of 100 ns.
+                let due = -i64::try_from(duration.as_nanos() / 100).unwrap_or(i64::MAX);
+                let due = FILETIME {
+                    dwLowDateTime: due as u32,
+                    dwHighDateTime: (due >> 32) as u32,
+                };
+                unsafe { SetThreadpoolTimer(timer, Some(&due), 0, None) };
+            }
+            Err(error) => {
+                log::error!("thread pool timer: {error}");
+                let runnable = unsafe { Runnable::<()>::from_raw(context) };
+                std::thread::spawn(move || {
+                    std::thread::sleep(duration);
+                    runnable.run()
+                });
+            }
+        }
+    }
+}
+
+/// The context is a `Runnable` given up with `into_raw`, and each callback runs once.
+unsafe extern "system" fn run_work(_: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
+    if let Some(context) = NonNull::new(context.cast()) {
+        unsafe { Runnable::<()>::from_raw(context) }.run();
+    }
+}
+
+unsafe extern "system" fn run_timer(_: PTP_CALLBACK_INSTANCE, context: *mut c_void, timer: PTP_TIMER) {
+    // Frees the timer once this callback returns.
+    unsafe { CloseThreadpoolTimer(timer) };
+    if let Some(context) = NonNull::new(context.cast()) {
+        unsafe { Runnable::<()>::from_raw(context) }.run();
     }
 }
 

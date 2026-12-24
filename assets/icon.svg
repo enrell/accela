@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- An "a" made of a wavefront (two circles tangent at the right, as in the Doppler effect)
+       catching up with a terminal cursor, which lights it. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#27525b"/>
+      <stop offset=".55" stop-color="#132c34"/>
+      <stop offset="1" stop-color="#0a171c"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".34"/>
+      <stop offset=".4" stop-color="#fff" stop-opacity=".08"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".12"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="390" cy="256" r="215">
+      <stop offset="0" stop-color="#ff9d3c" stop-opacity=".46"/>
+      <stop offset=".45" stop-color="#ff9d3c" stop-opacity=".11"/>
+      <stop offset="1" stop-color="#ff9d3c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="front" gradientUnits="userSpaceOnUse" x1="93" y1="0" x2="357" y2="0">
+      <stop offset="0" stop-color="#eff9f8"/>
+      <stop offset=".5" stop-color="#f8f4ea"/>
+      <stop offset=".8" stop-color="#ffe7c2"/>
+      <stop offset="1" stop-color="#ffcf8f"/>
+    </linearGradient>
+    <linearGradient id="cursor" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffcf85"/>
+      <stop offset="1" stop-color="#ff9d3c"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tile)" d="M20 210C20 60 60 20 210 20H302C452 20 492 60 492 210V302C492 452 452 492 302 492H210C60 492 20 452 20 302Z"/>
+  <path fill="url(#glow)" d="M20 210C20 60 60 20 210 20H302C452 20 492 60 492 210V302C492 452 452 492 302 492H210C60 492 20 452 20 302Z"/>
+  <!-- The arcs end at the tile's edge: some desktops draw this file with Qt, which has no clip-path. -->
+  <g fill="none" stroke="#a9ece4">
+    <path stroke-width="5" stroke-opacity=".20" d="M21.5 165.4A180 180 0 0 1 357 256A180 180 0 0 1 21.5 346.6"/>
+    <path stroke-width="4.5" stroke-opacity=".13" d="M197.2 20.1A254 254 0 0 1 357 256A254 254 0 0 1 197.2 491.9"/>
+    <path stroke-width="4" stroke-opacity=".08" d="M272.0 20A370 370 0 0 1 357 256A370 370 0 0 1 272.0 492"/>
+  </g>
+  <path fill="url(#front)" fill-rule="evenodd" d="M93 256a132 132 0 1 1 264 0a132 132 0 1 1-264 0zM181 256a88 88 0 1 0 176 0a88 88 0 1 0-176 0z"/>
+  <rect x="361" y="124" width="58" height="264" rx="13" fill="url(#cursor)"/>
+  <path fill="none" stroke="url(#rim)" stroke-width="5" d="M20 210C20 60 60 20 210 20H302C452 20 492 60 492 210V302C492 452 452 492 302 492H210C60 492 20 452 20 302Z"/>
+</svg>

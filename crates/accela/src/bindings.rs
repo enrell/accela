@@ -1,107 +1,140 @@
-//! Keyboard shortcuts: actions, defaults and the `bind = <keys> <action>` config syntax.
+//! Keyboard shortcuts: every action accela has, its defaults, and the
+//! `bind = <keys> <action>` config syntax. The command palette and the settings screen
+//! are built from the same table.
 
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Action {
-    // Window level (handled before the terminal sees the key).
-    NewTab,
-    NewWindow,
-    ClosePane,
-    SplitRight,
-    SplitDown,
-    FocusLeft,
-    FocusDown,
-    FocusUp,
-    FocusRight,
-    ResizeLeft,
-    ResizeDown,
-    ResizeUp,
-    ResizeRight,
-    NextTab,
-    PrevTab,
-    MoveTabLeft,
-    MoveTabRight,
-    // Terminal level.
-    Copy,
-    Paste,
-    PastePrimary,
-    Search,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    ScrollPageUp,
-    ScrollPageDown,
-    ScrollTop,
-    ScrollBottom,
-    PrevPrompt,
-    NextPrompt,
+/// Where an action runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Handled by the window before any terminal sees the key.
+    Window,
+    /// Handled by the focused terminal.
+    Terminal,
 }
 
-const NAMES: &[(&str, Action)] = &[
-    ("new_tab", Action::NewTab),
-    ("new_window", Action::NewWindow),
-    ("close_pane", Action::ClosePane),
-    ("split_right", Action::SplitRight),
-    ("split_down", Action::SplitDown),
-    ("focus_left", Action::FocusLeft),
-    ("focus_down", Action::FocusDown),
-    ("focus_up", Action::FocusUp),
-    ("focus_right", Action::FocusRight),
-    ("resize_left", Action::ResizeLeft),
-    ("resize_down", Action::ResizeDown),
-    ("resize_up", Action::ResizeUp),
-    ("resize_right", Action::ResizeRight),
-    ("next_tab", Action::NextTab),
-    ("prev_tab", Action::PrevTab),
-    ("move_tab_left", Action::MoveTabLeft),
-    ("move_tab_right", Action::MoveTabRight),
-    ("copy", Action::Copy),
-    ("paste", Action::Paste),
-    ("paste_primary", Action::PastePrimary),
-    ("search", Action::Search),
-    ("zoom_in", Action::ZoomIn),
-    ("zoom_out", Action::ZoomOut),
-    ("zoom_reset", Action::ZoomReset),
-    ("scroll_page_up", Action::ScrollPageUp),
-    ("scroll_page_down", Action::ScrollPageDown),
-    ("scroll_top", Action::ScrollTop),
-    ("scroll_bottom", Action::ScrollBottom),
-    ("prev_prompt", Action::PrevPrompt),
-    ("next_prompt", Action::NextPrompt),
-];
+pub struct ActionInfo {
+    pub action: Action,
+    /// Name in the config file.
+    pub name: &'static str,
+    /// Name in the command palette.
+    pub title: &'static str,
+    pub icon: &'static str,
+    pub level: Level,
+    /// Default shortcuts on every platform, separated by spaces.
+    keys: &'static str,
+    /// Extra defaults on Windows, where people expect them.
+    windows_keys: &'static str,
+}
+
+macro_rules! actions {
+    ($($level:ident { $($variant:ident $name:literal $title:literal $icon:literal $keys:literal $($win:literal)? ;)+ })+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Action { $($($variant,)+)+ }
+
+        pub static ACTIONS: &[ActionInfo] = &[$($(ActionInfo {
+            action: Action::$variant,
+            name: $name,
+            title: $title,
+            icon: $icon,
+            level: Level::$level,
+            keys: $keys,
+            windows_keys: concat!($($win)?),
+        },)+)+];
+    };
+}
+
+actions! {
+    Window {
+        NewTab "new_tab" "New tab" "plus" "ctrl+shift+t";
+        NewTabFrom "new_tab_with" "New tab with another shell…" "layers" "ctrl+shift+alt+t";
+        NewWindow "new_window" "New window" "external-link" "ctrl+shift+n";
+        ReopenTab "reopen_tab" "Reopen closed tab" "history" "ctrl+shift+z";
+        CloseTab "close_tab" "Close tab" "x" "ctrl+shift+q";
+        ClosePane "close_pane" "Close pane" "x" "ctrl+shift+w";
+        RenameTab "rename_tab" "Rename tab" "pencil" "ctrl+shift+r";
+        NewGroup "new_group" "Put tab in a new group" "folder" "ctrl+shift+g";
+        NextTab "next_tab" "Next tab" "chevron-down" "ctrl+tab ctrl+shift+pagedown";
+        PrevTab "prev_tab" "Previous tab" "chevron-up" "ctrl+shift+tab ctrl+shift+pageup";
+        LastTab "last_tab" "Switch to the last used tab" "history" "ctrl+shift+backspace";
+        MoveTabUp "move_tab_up" "Move tab up" "arrow-up" "ctrl+shift+alt+pageup";
+        MoveTabDown "move_tab_down" "Move tab down" "arrow-down" "ctrl+shift+alt+pagedown";
+        Tab1 "go_to_tab_1" "Go to tab 1" "terminal" "alt+1";
+        Tab2 "go_to_tab_2" "Go to tab 2" "terminal" "alt+2";
+        Tab3 "go_to_tab_3" "Go to tab 3" "terminal" "alt+3";
+        Tab4 "go_to_tab_4" "Go to tab 4" "terminal" "alt+4";
+        Tab5 "go_to_tab_5" "Go to tab 5" "terminal" "alt+5";
+        Tab6 "go_to_tab_6" "Go to tab 6" "terminal" "alt+6";
+        Tab7 "go_to_tab_7" "Go to tab 7" "terminal" "alt+7";
+        Tab8 "go_to_tab_8" "Go to tab 8" "terminal" "alt+8";
+        TabLast "go_to_tab_last" "Go to the bottom tab" "terminal" "alt+9";
+        SplitRight "split_right" "Split right" "split-right" "ctrl+shift+d";
+        SplitDown "split_down" "Split down" "split-down" "ctrl+shift+e";
+        FocusLeft "focus_left" "Focus pane on the left" "chevron-left" "ctrl+shift+h";
+        FocusDown "focus_down" "Focus pane below" "chevron-down" "ctrl+shift+j";
+        FocusUp "focus_up" "Focus pane above" "chevron-up" "ctrl+shift+k";
+        FocusRight "focus_right" "Focus pane on the right" "chevron-right" "ctrl+shift+l";
+        ResizeLeft "resize_left" "Move divider left" "chevron-left" "ctrl+shift+alt+h";
+        ResizeDown "resize_down" "Move divider down" "chevron-down" "ctrl+shift+alt+j";
+        ResizeUp "resize_up" "Move divider up" "chevron-up" "ctrl+shift+alt+k";
+        ResizeRight "resize_right" "Move divider right" "chevron-right" "ctrl+shift+alt+l";
+        EqualizePanes "equalize_panes" "Make panes the same size" "columns" "ctrl+shift+alt+e";
+        ZoomPane "zoom_pane" "Maximize or restore pane" "maximize" "ctrl+shift+enter";
+        PaneToTab "pane_to_tab" "Move pane to a new tab" "external-link" "ctrl+shift+m";
+        Broadcast "broadcast_input" "Type in every pane of the tab" "broadcast" "ctrl+shift+i";
+        Palette "command_palette" "Command palette" "command" "ctrl+shift+p";
+        SwitchTab "switch_tab" "Search tabs and folders…" "search" "ctrl+shift+a";
+        Themes "themes" "Change theme…" "palette" "ctrl+shift+alt+p";
+        Settings "settings" "Settings" "settings" "ctrl+,";
+        Shortcuts "shortcuts" "Keyboard shortcuts" "keyboard" "ctrl+shift+/ ctrl+shift+?";
+        EditConfig "edit_config" "Open the config file" "file-text" "ctrl+shift+,  ctrl+shift+<";
+        ToggleSidebar "toggle_sidebar" "Collapse or expand the sidebar" "panel-left" "ctrl+shift+b";
+        HideSidebar "hide_sidebar" "Hide or show the sidebar" "panel-left-close" "ctrl+shift+alt+b";
+        Fullscreen "fullscreen" "Full screen" "maximize" "f11";
+    }
+    Terminal {
+        Copy "copy" "Copy" "copy" "ctrl+shift+c" "ctrl+insert";
+        CopyOrInterrupt "copy_or_interrupt" "Copy, or Ctrl+C when nothing is selected" "copy" "" "ctrl+c";
+        Paste "paste" "Paste" "clipboard" "ctrl+shift+v" "ctrl+v";
+        PastePrimary "paste_primary" "Paste the selection" "clipboard" "shift+insert";
+        SelectAll "select_all" "Select everything" "square" "ctrl+shift+alt+a";
+        CopyOutput "copy_output" "Copy the last command's output" "copy" "ctrl+shift+y";
+        Search "search" "Find in the scrollback" "search" "ctrl+shift+f";
+        Hints "hints" "Open or copy something on screen…" "zap" "ctrl+shift+o";
+        Clear "clear" "Clear the screen and history" "trash" "ctrl+shift+delete";
+        ZoomIn "zoom_in" "Bigger text" "plus" "ctrl+= ctrl++ ctrl+shift+= ctrl+shift++";
+        ZoomOut "zoom_out" "Smaller text" "type" "ctrl+-";
+        ZoomReset "zoom_reset" "Reset the text size" "type" "ctrl+0";
+        ScrollPageUp "scroll_page_up" "Scroll up a page" "arrow-up" "shift+pageup";
+        ScrollPageDown "scroll_page_down" "Scroll down a page" "arrow-down" "shift+pagedown";
+        ScrollTop "scroll_top" "Scroll to the top" "arrow-up" "shift+home";
+        ScrollBottom "scroll_bottom" "Scroll to the bottom" "arrow-down" "shift+end";
+        PrevPrompt "prev_prompt" "Previous command" "chevron-up" "ctrl+shift+up";
+        NextPrompt "next_prompt" "Next command" "chevron-down" "ctrl+shift+down";
+    }
+}
+
+/// Older names that keep working in config files.
+const ALIASES: &[(&str, Action)] = &[("move_tab_left", Action::MoveTabUp), ("move_tab_right", Action::MoveTabDown)];
 
 impl Action {
+    pub fn info(self) -> &'static ActionInfo {
+        // The table is generated in the order of the enum.
+        &ACTIONS[self as usize]
+    }
+
     pub fn from_name(s: &str) -> Option<Action> {
-        NAMES.iter().find(|(n, _)| *n == s).map(|(_, a)| *a)
+        let alias = || ALIASES.iter().find(|(n, _)| *n == s).map(|(_, a)| *a);
+        ACTIONS.iter().find(|i| i.name == s).map(|i| i.action).or_else(alias)
     }
 
-    pub fn name(self) -> &'static str {
-        NAMES.iter().find(|(_, a)| *a == self).map(|(n, _)| *n).expect("every action has a name")
-    }
-
-    /// Whether the window (tabs/splits) handles this action rather than a terminal.
-    pub fn is_window_level(self) -> bool {
-        matches!(
-            self,
-            Action::NewTab
-                | Action::NewWindow
-                | Action::ClosePane
-                | Action::SplitRight
-                | Action::SplitDown
-                | Action::FocusLeft
-                | Action::FocusDown
-                | Action::FocusUp
-                | Action::FocusRight
-                | Action::ResizeLeft
-                | Action::ResizeDown
-                | Action::ResizeUp
-                | Action::ResizeRight
-                | Action::NextTab
-                | Action::PrevTab
-                | Action::MoveTabLeft
-                | Action::MoveTabRight
-        )
+    /// The tab an action jumps to (`usize::MAX` is the last one).
+    pub fn tab_index(self) -> Option<usize> {
+        let (first, i) = (Action::Tab1 as usize, self as usize);
+        match self {
+            Action::TabLast => Some(usize::MAX),
+            _ => (first..Action::TabLast as usize).contains(&i).then(|| i - first),
+        }
     }
 }
 
@@ -156,6 +189,54 @@ impl Chord {
     pub fn from_keystroke(key: &str, m: &gpui::Modifiers) -> Chord {
         Chord { key: key.to_string(), ctrl: m.control, shift: m.shift, alt: m.alt, super_: m.platform }
     }
+
+    /// Whether this can be a shortcut without taking ordinary typing away.
+    pub fn is_bindable(&self) -> bool {
+        let function = self.key.len() > 1 && self.key.starts_with('f');
+        is_named_key(&self.key) && (function || self.ctrl || self.alt || self.super_ || self.shift)
+            || self.key.chars().count() == 1 && (self.ctrl || self.alt || self.super_)
+    }
+
+    /// The parts to show as key caps: `["Ctrl", "Shift", "T"]`.
+    pub fn caps(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        let logo = if cfg!(windows) { "Win" } else { "Super" };
+        for (on, name) in [(self.ctrl, "Ctrl"), (self.super_, logo), (self.alt, "Alt"), (self.shift, "Shift")] {
+            if on {
+                v.push(name.to_string());
+            }
+        }
+        v.push(match self.key.as_str() {
+            "pageup" => "PgUp".into(),
+            "pagedown" => "PgDn".into(),
+            "up" => "↑".into(),
+            "down" => "↓".into(),
+            "left" => "←".into(),
+            "right" => "→".into(),
+            "enter" => "Enter".into(),
+            "backspace" => "Backspace".into(),
+            "delete" => "Del".into(),
+            "insert" => "Ins".into(),
+            "escape" => "Esc".into(),
+            k => {
+                let mut c = k.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+            }
+        });
+        v
+    }
+}
+
+/// The config syntax, parsed back by [`Chord::parse`].
+impl std::fmt::Display for Chord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (on, name) in [(self.ctrl, "ctrl+"), (self.shift, "shift+"), (self.alt, "alt+"), (self.super_, "super+")] {
+            if on {
+                f.write_str(name)?;
+            }
+        }
+        f.write_str(&self.key)
+    }
 }
 
 fn is_named_key(k: &str) -> bool {
@@ -184,54 +265,30 @@ pub struct Bindings {
     map: HashMap<Chord, Action>,
 }
 
-const DEFAULTS: &[(&str, Action)] = &[
-    ("ctrl+shift+t", Action::NewTab),
-    ("ctrl+shift+n", Action::NewWindow),
-    ("ctrl+shift+w", Action::ClosePane),
-    ("ctrl+shift+d", Action::SplitRight),
-    ("ctrl+shift+e", Action::SplitDown),
-    ("ctrl+shift+h", Action::FocusLeft),
-    ("ctrl+shift+j", Action::FocusDown),
-    ("ctrl+shift+k", Action::FocusUp),
-    ("ctrl+shift+l", Action::FocusRight),
-    ("ctrl+shift+alt+h", Action::ResizeLeft),
-    ("ctrl+shift+alt+j", Action::ResizeDown),
-    ("ctrl+shift+alt+k", Action::ResizeUp),
-    ("ctrl+shift+alt+l", Action::ResizeRight),
-    ("ctrl+tab", Action::NextTab),
-    ("ctrl+shift+tab", Action::PrevTab),
-    ("ctrl+shift+pagedown", Action::NextTab),
-    ("ctrl+shift+pageup", Action::PrevTab),
-    ("ctrl+shift+alt+pageup", Action::MoveTabLeft),
-    ("ctrl+shift+alt+pagedown", Action::MoveTabRight),
-    ("ctrl+shift+c", Action::Copy),
-    ("ctrl+shift+v", Action::Paste),
-    ("shift+insert", Action::PastePrimary),
-    ("ctrl+shift+f", Action::Search),
-    ("ctrl+=", Action::ZoomIn),
-    ("ctrl++", Action::ZoomIn),
-    ("ctrl+shift+=", Action::ZoomIn),
-    ("ctrl+shift++", Action::ZoomIn),
-    ("ctrl+-", Action::ZoomOut),
-    ("ctrl+0", Action::ZoomReset),
-    ("shift+pageup", Action::ScrollPageUp),
-    ("shift+pagedown", Action::ScrollPageDown),
-    ("shift+home", Action::ScrollTop),
-    ("shift+end", Action::ScrollBottom),
-    ("ctrl+shift+up", Action::PrevPrompt),
-    ("ctrl+shift+down", Action::NextPrompt),
-];
-
 impl Default for Bindings {
     fn default() -> Self {
-        let map = DEFAULTS.iter().map(|(k, a)| (Chord::parse(k).expect("valid default"), *a)).collect();
-        Bindings { map }
+        Self::defaults(cfg!(windows))
     }
 }
 
 impl Bindings {
+    fn defaults(windows: bool) -> Self {
+        let mut map = HashMap::new();
+        for i in ACTIONS {
+            let extra = if windows { i.windows_keys } else { "" };
+            for k in i.keys.split_whitespace().chain(extra.split_whitespace()) {
+                map.insert(Chord::parse(k).expect("valid default"), i.action);
+            }
+        }
+        Bindings { map }
+    }
+
     pub fn get(&self, key: &str, m: &gpui::Modifiers) -> Option<Action> {
         self.map.get(&Chord::from_keystroke(key, m)).copied()
+    }
+
+    pub fn action(&self, chord: &Chord) -> Option<Action> {
+        self.map.get(chord).copied()
     }
 
     /// Apply one `bind` value: `<chord> <action>` or `<chord> none` (the key then goes
@@ -256,10 +313,26 @@ impl Bindings {
         Ok(())
     }
 
-    /// Chords bound to `action`, for help/documentation.
-    #[cfg(test)]
+    /// Whether two chords written differently are the same (`Shift+Ctrl+X`, `ctrl+shift+x`).
+    pub fn same_chord(a: &str, b: &str) -> bool {
+        matches!((Chord::parse(a), Chord::parse(b)), (Ok(a), Ok(b)) if a == b)
+    }
+
+    /// Chords bound to `action`, the most convenient to show first.
     pub fn chords(&self, action: Action) -> Vec<&Chord> {
-        self.map.iter().filter(|(_, a)| **a == action).map(|(c, _)| c).collect()
+        let mut v: Vec<&Chord> = self.map.iter().filter(|(_, a)| **a == action).map(|(c, _)| c).collect();
+        let info = action.info();
+        let rank = |c: &Chord| {
+            let mut defaults = info.keys.split_whitespace().chain(info.windows_keys.split_whitespace());
+            // A chord the user chose says more than a default.
+            defaults.position(|k| Chord::parse(k).is_ok_and(|d| d == *c)).map_or(0, |i| i + 1)
+        };
+        v.sort_by_key(|c| (rank(c), c.to_string()));
+        v
+    }
+
+    pub fn chord(&self, action: Action) -> Option<&Chord> {
+        self.chords(action).first().copied()
     }
 }
 
@@ -286,37 +359,71 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_valid_and_distinct_per_level() {
-        let b = Bindings::default();
-        assert_eq!(b.get("t", &mods(true, true, false)), Some(Action::NewTab));
-        assert_eq!(b.get("f", &mods(true, true, false)), Some(Action::Search));
-        assert_eq!(b.get("pageup", &mods(false, true, false)), Some(Action::ScrollPageUp));
-        // Keys that belong to programs are never bound by default.
-        for (k, m) in
-            [("c", mods(true, false, false)), ("t", mods(true, false, false)), ("a", mods(false, false, false))]
+    fn chords_print_what_they_parse() {
+        for s in ["ctrl+shift+t", "alt+enter", "ctrl++", "f11", "ctrl+shift+alt+super+pageup", "ctrl+,"] {
+            assert_eq!(Chord::parse(s).unwrap().to_string(), s);
+        }
+        assert_eq!(Chord::parse("ctrl+shift+alt+pageup").unwrap().caps(), ["Ctrl", "Alt", "Shift", "PgUp"]);
+        assert_eq!(Chord::parse("ctrl+t").unwrap().caps(), ["Ctrl", "T"]);
+    }
+
+    #[test]
+    fn only_chords_that_leave_typing_alone_are_bindable() {
+        for (s, ok) in
+            [("t", false), ("shift+t", false), ("enter", false), ("ctrl+t", true), ("f5", true), ("shift+home", true)]
         {
-            assert_eq!(b.get(k, &m), None, "{k}");
+            assert_eq!(Chord::parse(s).unwrap().is_bindable(), ok, "{s}");
         }
     }
 
     #[test]
-    fn every_action_has_a_default_and_a_unique_name() {
-        let b = Bindings::default();
-        for (name, a) in NAMES {
-            assert_eq!(Action::from_name(name), Some(*a));
-            assert_eq!(a.name(), *name);
-            assert!(!b.chords(*a).is_empty(), "{name} has no default");
+    fn keys_that_belong_to_programs_are_free_by_default() {
+        let b = Bindings::defaults(false);
+        assert_eq!(b.get("t", &mods(true, true, false)), Some(Action::NewTab));
+        assert_eq!(b.get("f", &mods(true, true, false)), Some(Action::Search));
+        assert_eq!(b.get("pageup", &mods(false, true, false)), Some(Action::ScrollPageUp));
+        for c in 'a'..='z' {
+            let k = c.to_string();
+            assert_eq!(b.get(&k, &mods(true, false, false)), None, "ctrl+{k}");
+            assert_eq!(b.get(&k, &mods(false, false, true)), None, "alt+{k}");
+            assert_eq!(b.get(&k, &mods(false, false, false)), None, "{k}");
         }
-        let mut names: Vec<_> = NAMES.iter().map(|(n, _)| n).collect();
-        names.dedup();
-        assert_eq!(names.len(), NAMES.len());
+    }
+
+    #[test]
+    fn windows_adds_what_people_expect_there() {
+        let b = Bindings::defaults(true);
+        assert_eq!(b.get("c", &mods(true, false, false)), Some(Action::CopyOrInterrupt));
+        assert_eq!(b.get("v", &mods(true, false, false)), Some(Action::Paste));
+        assert_eq!(b.get("c", &mods(true, true, false)), Some(Action::Copy));
+    }
+
+    #[test]
+    fn the_action_table_is_consistent() {
+        let mut chords = HashMap::new();
+        for (n, i) in ACTIONS.iter().enumerate() {
+            assert_eq!(i.action as usize, n);
+            assert_eq!(Action::from_name(i.name), Some(i.action));
+            assert!(crate::assets::has_icon(i.icon), "{}: no icon {}", i.name, i.icon);
+            for k in i.keys.split_whitespace().chain(i.windows_keys.split_whitespace()) {
+                let c = Chord::parse(k).unwrap();
+                assert!(c.is_bindable(), "{k}");
+                assert_eq!(chords.insert(c, i.name), None, "{k} is a default for two actions");
+            }
+        }
+        assert_eq!(Action::from_name("move_tab_left"), Some(Action::MoveTabUp));
+        assert_eq!(Action::Tab1.tab_index(), Some(0));
+        assert_eq!(Action::Tab8.tab_index(), Some(7));
+        assert_eq!(Action::TabLast.tab_index(), Some(usize::MAX));
+        assert_eq!(Action::SplitRight.tab_index(), None);
     }
 
     #[test]
     fn rebind_unbind_clear() {
-        let mut b = Bindings::default();
+        let mut b = Bindings::defaults(false);
         b.apply("alt+t new_tab").unwrap();
         assert_eq!(b.get("t", &mods(false, false, true)), Some(Action::NewTab));
+        assert_eq!(b.chord(Action::NewTab).unwrap().to_string(), "alt+t", "the user's choice is shown first");
         b.apply("ctrl+shift+t none").unwrap();
         assert_eq!(b.get("t", &mods(true, true, false)), None);
         b.apply("ctrl+shift+d split_down").unwrap();

@@ -1,0 +1,462 @@
+//! The real window with real terminals (shells in PTYs), driven through GPUI's headless
+//! test platform: keys go through the same dispatch as in the app.
+
+use crate::app::{self, AppState};
+use crate::bindings::Action;
+use crate::config::SidebarMode;
+use crate::panes::{Dir, Node};
+use crate::tabs::Place;
+use crate::terminal::{Status, TerminalView};
+use crate::workspace::{Badge, Overlay, Start, Workspace};
+use crate::{Launch, config};
+use accela_sys::profiles::{Profile, ShellKind};
+use gpui::{Entity, EntityId, TestAppContext, VisualTestContext};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+
+fn setup(cx: &mut TestAppContext, extra: &str) {
+    // PTY reader threads are real threads: let the executor wait for them.
+    cx.executor().allow_parking();
+    let (mut c, w) = config::parse(extra);
+    assert!(w.is_empty(), "{w:?}");
+    c.shell.get_or_insert(SHELL.into());
+    cx.update(|cx| cx.set_global(AppState::new(c, vec![])));
+}
+
+fn open_with<'a>(
+    cx: &'a mut TestAppContext,
+    extra: &str,
+    start: Start,
+) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    setup(cx, extra);
+    cx.add_window_view(|window, cx| Workspace::new(start, window, cx))
+}
+
+fn open<'a>(cx: &'a mut TestAppContext, extra: &str) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    open_with(cx, extra, Start::Fresh(Launch::default()))
+}
+
+/// Run the app until `cond` holds (real processes answer asynchronously).
+fn wait_until(
+    cx: &mut VisualTestContext,
+    ws: &Entity<Workspace>,
+    what: &str,
+    cond: impl Fn(&Workspace, &gpui::App) -> bool,
+) {
+    let start = Instant::now();
+    loop {
+        // Timers run on the test's clock, which only moves when told to.
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        if ws.read_with(cx, |w, cx| cond(w, cx)) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Panes per tab, and which tab is active.
+fn state(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (Vec<usize>, usize) {
+    ws.read_with(cx, |w, _| {
+        let panes = w.tabs.list().iter().map(|t| t.root.leaves().len()).collect();
+        (panes, w.tabs.active_id().and_then(|id| w.tabs.index(id)).unwrap())
+    })
+}
+
+fn focused(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> EntityId {
+    cx.update(|window, cx| ws.read(cx).current(window, cx)).unwrap()
+}
+
+fn view(ws: &Entity<Workspace>, cx: &mut VisualTestContext, pane: EntityId) -> Entity<TerminalView> {
+    ws.read_with(cx, |w, _| w.view(pane).unwrap().clone())
+}
+
+fn screen_has(w: &Workspace, cx: &gpui::App, pane: EntityId, text: &str) -> bool {
+    w.view(pane).is_some_and(|v| v.read(cx).screen_text().iter().any(|l| l.contains(text)))
+}
+
+/// Type a line into the focused pane.
+fn enter(cx: &mut VisualTestContext, line: &str) {
+    cx.simulate_input(line);
+    cx.simulate_keystrokes("enter");
+}
+
+#[gpui::test]
+fn tabs_open_switch_and_move(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    assert_eq!(state(&ws, cx), (vec![1], 0));
+    cx.simulate_keystrokes("ctrl-shift-t ctrl-shift-t");
+    assert_eq!(state(&ws, cx), (vec![1, 1, 1], 2));
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(state(&ws, cx).1, 0, "wraps around");
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(state(&ws, cx).1, 2);
+    let moved = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-alt-pageup ctrl-shift-alt-pageup");
+    assert_eq!(state(&ws, cx).1, 0);
+    assert_eq!(focused(&ws, cx), moved, "the moved tab stays active, with the keyboard");
+    cx.simulate_keystrokes("alt-2");
+    assert_eq!(state(&ws, cx).1, 1);
+    cx.simulate_keystrokes("alt-9");
+    assert_eq!(state(&ws, cx).1, 2, "alt+9 is the last one, however many there are");
+    cx.simulate_keystrokes("alt-8");
+    assert_eq!(state(&ws, cx).1, 2);
+}
+
+#[gpui::test]
+fn splits_focus_resize_and_close(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let first = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-d");
+    let second = focused(&ws, cx);
+    assert_ne!(first, second, "focus moves to the new pane");
+    assert_eq!(state(&ws, cx).0, [2]);
+    cx.simulate_keystrokes("ctrl-shift-h");
+    assert_eq!(focused(&ws, cx), first);
+    cx.simulate_keystrokes("ctrl-shift-l");
+    assert_eq!(focused(&ws, cx), second);
+    let ratio = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        ws.read_with(cx, |w, _| match &w.tabs.active().unwrap().root {
+            Node::Split { ratio, .. } => *ratio,
+            _ => unreachable!(),
+        })
+    };
+    // Grow the right pane: the divider moves left.
+    cx.simulate_keystrokes("ctrl-shift-alt-l");
+    assert!(ratio(&ws, cx) < 0.5);
+    cx.simulate_keystrokes("ctrl-shift-alt-e");
+    assert_eq!(ratio(&ws, cx), 0.5);
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    assert!(ws.read_with(cx, |w, _| w.tabs.active().unwrap().zoomed));
+    // Close the focused pane: the other one takes over, with focus.
+    cx.simulate_keystrokes("ctrl-shift-w");
+    assert_eq!(state(&ws, cx).0, [1]);
+    assert_eq!(focused(&ws, cx), first);
+    ws.read_with(cx, |w, _| {
+        assert!(w.view(second).is_none(), "the closed terminal was dropped");
+        assert!(!w.tabs.active().unwrap().zoomed);
+    });
+}
+
+#[gpui::test]
+fn panes_and_tabs_turn_into_each_other(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let first = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-d");
+    let second = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-m");
+    assert_eq!(state(&ws, cx), (vec![1, 1], 1));
+    assert_eq!(focused(&ws, cx), second);
+    let source = ws.read_with(cx, |w, _| w.tabs.active_id().unwrap());
+    ws.update_in(cx, |w, window, cx| w.merge_tab(source, first, Dir::Left, window, cx));
+    assert_eq!(state(&ws, cx), (vec![2], 0));
+    assert_eq!(ws.read_with(cx, |w, _| w.tabs.active().unwrap().root.leaves()), [second, first]);
+    assert_eq!(focused(&ws, cx), second);
+}
+
+#[gpui::test]
+fn custom_bindings_replace_defaults(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "bind = ctrl+shift+t none\nbind = alt+n new_tab\n");
+    cx.simulate_keystrokes("ctrl-shift-t");
+    assert_eq!(state(&ws, cx).0.len(), 1, "unbound shortcut does nothing");
+    cx.simulate_keystrokes("alt-n");
+    assert_eq!(state(&ws, cx).0.len(), 2);
+}
+
+#[gpui::test]
+fn exiting_the_shell_closes_only_its_pane(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let survivor = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-e");
+    // Typed into the focused (new) pane: key encoder -> PTY -> shell.
+    enter(cx, "exit");
+    wait_until(cx, &ws, "pane to close", |w, _| w.tabs.active().unwrap().root.leaves().len() == 1);
+    assert_eq!(focused(&ws, cx), survivor);
+}
+
+#[gpui::test]
+fn a_program_that_fails_at_once_leaves_its_message(cx: &mut TestAppContext) {
+    let command: Vec<String> = match cfg!(windows) {
+        true => ["cmd.exe", "/c", "echo broken& exit 3"].map(String::from).to_vec(),
+        false => ["/bin/sh", "-c", "echo broken; exit 3"].map(String::from).to_vec(),
+    };
+    let launch = Launch { command: Some(command), ..Default::default() };
+    let (ws, cx) = open_with(cx, "", Start::Fresh(launch));
+    let pane = focused(&ws, cx);
+    wait_until(cx, &ws, "the note", |w, cx| screen_has(w, cx, pane, "ended with code 3"));
+    assert!(ws.read_with(cx, |w, cx| screen_has(w, cx, pane, "broken")));
+    assert!(ws.read_with(cx, |w, cx| w.snapshot_for_test(cx).is_none()), "one-off windows aren't saved");
+}
+
+#[gpui::test]
+fn broadcasting_types_in_every_pane(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-i");
+    assert!(!ws.read_with(cx, |w, _| w.tabs.active().unwrap().broadcast), "pointless with one pane");
+    let first = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-d ctrl-shift-i");
+    let second = focused(&ws, cx);
+    enter(cx, "echo to-all-of-you");
+    for pane in [first, second] {
+        wait_until(cx, &ws, "output in both panes", |w, cx| screen_has(w, cx, pane, "to-all-of-you"));
+    }
+    cx.simulate_keystrokes("ctrl-shift-i");
+    enter(cx, "echo just-here");
+    wait_until(cx, &ws, "output", |w, cx| screen_has(w, cx, second, "just-here"));
+    assert!(!ws.read_with(cx, |w, cx| screen_has(w, cx, first, "just-here")));
+}
+
+#[gpui::test]
+fn renaming_a_tab(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let id = ws.read_with(cx, |w, _| w.tabs.active_id().unwrap());
+    let title =
+        |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |w, cx| w.tab_title(id, cx).to_string());
+    let automatic = title(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.simulate_input("api server");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(title(&ws, cx), "api server");
+    // Escape forgets the edit; the keyboard goes back to the shell either way.
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.simulate_input("oops");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(title(&ws, cx), "api server");
+    let pane = focused(&ws, cx);
+    enter(cx, "echo typed-in-shell");
+    wait_until(cx, &ws, "the shell to have the keyboard", |w, cx| screen_has(w, cx, pane, "typed-in-shell"));
+    // Clearing the name goes back to the automatic title.
+    cx.simulate_keystrokes("ctrl-shift-r backspace enter");
+    assert_eq!(title(&ws, cx), automatic);
+}
+
+#[gpui::test]
+fn groups_are_created_named_and_filled(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "sidebar = rail");
+    cx.simulate_keystrokes("ctrl-shift-t ctrl-shift-g");
+    assert_eq!(ws.read_with(cx, |w, _| w.sidebar.mode), SidebarMode::Expanded, "there must be room to type");
+    cx.simulate_input("backend");
+    cx.simulate_keystrokes("enter ctrl-shift-t");
+    ws.read_with(cx, |w, _| {
+        let g = &w.tabs.groups()[0];
+        assert_eq!(g.name, "backend");
+        let members: Vec<bool> = w.tabs.list().iter().map(|t| t.group == Some(g.id)).collect();
+        assert_eq!(members, [false, true, true], "new tabs join the group they're opened from");
+    });
+}
+
+#[gpui::test]
+fn the_palette_finds_and_runs_commands(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-p");
+    assert!(ws.read_with(cx, |w, _| matches!(w.overlay, Some(Overlay::Palette { .. }))));
+    cx.simulate_input("spl rig");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(state(&ws, cx).0, [2]);
+    assert!(ws.read_with(cx, |w, _| w.overlay.is_none()));
+    // Escape gives the keyboard back.
+    let pane = focused(&ws, cx);
+    cx.simulate_keystrokes("ctrl-shift-p escape");
+    enter(cx, "echo still-here");
+    wait_until(cx, &ws, "typing", |w, cx| screen_has(w, cx, pane, "still-here"));
+}
+
+#[gpui::test]
+fn themes_are_previewed_and_put_back(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "theme = nord");
+    let pane = focused(&ws, cx);
+    let v = view(&ws, cx, pane);
+    let current = |cx: &mut VisualTestContext| v.read_with(cx, |v, cx| (v.background(), app::state(cx).scheme.id));
+    let nord = current(cx);
+    cx.simulate_keystrokes("ctrl-shift-alt-p");
+    cx.simulate_input("dracula");
+    let tried = current(cx);
+    assert_eq!(tried.1, "dracula");
+    assert_ne!(tried.0, nord.0, "the terminal itself changes colors");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(current(cx), nord);
+}
+
+#[gpui::test]
+fn config_changes_reach_open_windows(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let (c, _) = config::parse("sidebar = hidden\ntheme = navi\nbind = alt+n new_tab");
+    cx.update(|_, cx| app::set_config(cx, c, vec!["line 9: something".into()]));
+    cx.run_until_parked();
+    ws.read_with(cx, |w, _| {
+        assert_eq!(w.sidebar.mode, SidebarMode::Hidden);
+        assert!(w.toasts.iter().any(|t| t.text.contains("line 9")), "mistakes are shown in the window");
+    });
+    cx.simulate_keystrokes("alt-n");
+    assert_eq!(state(&ws, cx).0.len(), 2);
+}
+
+#[gpui::test]
+fn sessions_come_back_as_they_were(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-d ctrl-shift-e ctrl-shift-t ctrl-shift-g");
+    cx.simulate_input("ops");
+    cx.simulate_keystrokes("enter alt-1");
+    ws.update(cx, |w, _| {
+        let id = w.tabs.list()[1].id;
+        let t = w.tabs.get_mut(id).unwrap();
+        (t.name, t.color) = (Some("logs".into()), Some(3));
+    });
+    let saved = ws.read_with(cx, |w, cx| w.snapshot_for_test(cx).unwrap());
+    assert_eq!(saved.active, 0);
+    let json = serde_json::to_string(&saved).unwrap();
+    let start = Start::Restore(serde_json::from_str(&json).unwrap());
+    let ws2 = cx.update(|window, cx| cx.new_workspace(start, window));
+    cx.run_until_parked();
+    let again = ws2.read_with(cx, |w, cx| w.snapshot_for_test(cx).unwrap());
+    assert_eq!(again, saved);
+}
+
+#[gpui::test]
+fn closed_tabs_can_be_reopened(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-t ctrl-shift-d");
+    let id = ws.read_with(cx, |w, _| w.tabs.active_id().unwrap());
+    ws.update_in(cx, |w, window, cx| w.close_tab(id, window, cx));
+    assert_eq!(state(&ws, cx).0, [1]);
+    cx.simulate_keystrokes("ctrl-shift-z");
+    assert_eq!(state(&ws, cx), (vec![1, 2], 1));
+}
+
+#[gpui::test]
+fn dragging_a_tab_changes_order_and_group(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-t ctrl-shift-t ctrl-shift-g enter");
+    let (ids, group) =
+        ws.read_with(cx, |w, _| (w.tabs.list().iter().map(|t| t.id).collect::<Vec<_>>(), w.tabs.groups()[0].id));
+    ws.update(cx, |w, cx| w.move_tab(ids[0], Place::Before(ids[2]), cx));
+    ws.read_with(cx, |w, _| {
+        assert_eq!(w.tabs.list().iter().map(|t| t.id).collect::<Vec<_>>(), [ids[1], ids[0], ids[2]]);
+        assert_eq!(w.tabs.get(ids[0]).unwrap().group, Some(group));
+    });
+}
+
+/// Unix only: it needs a foreground process that the shell itself doesn't hide.
+#[cfg(unix)]
+#[gpui::test]
+fn closing_asks_when_something_is_running(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-t");
+    let pane = focused(&ws, cx);
+    enter(cx, "sleep 1000");
+    wait_until(cx, &ws, "sleep to start", |w, cx| !w.view(pane).unwrap().read(cx).running_programs().is_empty());
+    cx.simulate_keystrokes("ctrl-shift-w");
+    let detail = ws.read_with(cx, |w, _| match &w.overlay {
+        Some(Overlay::Dialog(d)) => d.detail.clone().unwrap(),
+        _ => panic!("no question asked"),
+    });
+    assert_eq!(detail, "sleep 1000");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(state(&ws, cx).0.len(), 2, "still open");
+    cx.simulate_keystrokes("ctrl-shift-w enter");
+    assert_eq!(state(&ws, cx).0.len(), 1);
+}
+
+#[gpui::test]
+fn pasting_lines_asks_unless_the_program_can_take_them(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let pane = focused(&ws, cx);
+    cx.update(|_, cx| app::write_clipboard(cx, "echo one\necho two\n".into()));
+    cx.simulate_keystrokes("ctrl-shift-v");
+    assert!(ws.read_with(cx, |w, _| matches!(w.overlay, Some(Overlay::Dialog(_)))));
+    cx.simulate_keystrokes("escape");
+    // One line needs no question.
+    cx.update(|_, cx| app::write_clipboard(cx, "echo pasted".into()));
+    cx.simulate_keystrokes("ctrl-shift-v enter");
+    assert!(ws.read_with(cx, |w, _| w.overlay.is_none()));
+    wait_until(cx, &ws, "the paste", |w, cx| screen_has(w, cx, pane, "pasted"));
+    assert!(!ws.read_with(cx, |w, cx| screen_has(w, cx, pane, "one")));
+}
+
+/// The whole chain: shell integration → blocks in the core → the sidebar.
+#[cfg(unix)]
+#[gpui::test]
+fn commands_show_up_in_the_sidebar(cx: &mut TestAppContext) {
+    if !std::path::Path::new("/bin/bash").exists() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("accela-gui-{}", std::process::id()));
+    setup(cx, "shell = /bin/bash");
+    let scripts = accela_sys::integration::prepare(&dir).unwrap();
+    cx.update(|cx| cx.global_mut::<AppState>().integration = Some(scripts));
+    let (ws, cx) = cx.add_window_view(|window, cx| {
+        Workspace::new(Start::Fresh(Launch { cwd: Some("/tmp".into()), ..Default::default() }), window, cx)
+    });
+    let pane = focused(&ws, cx);
+    let info = move |w: &Workspace, cx: &gpui::App| w.info(pane, cx).unwrap().clone();
+    wait_until(cx, &ws, "the prompt", |w, cx| info(w, cx).title == "tmp");
+    // `read` keeps the shell busy until something is typed.
+    enter(cx, "read answer; false");
+    wait_until(cx, &ws, "the command in the title", |w, cx| {
+        let i = info(w, cx);
+        i.status == Status::Running && i.title == "read answer; false"
+    });
+    // It ends while another tab is in front: that leaves a badge.
+    let v = view(&ws, cx, pane);
+    cx.simulate_keystrokes("ctrl-shift-t");
+    v.update(cx, |v, cx| v.paste_text("x\r", cx));
+    let first = ws.read_with(cx, |w, _| w.tabs.list()[0].id);
+    wait_until(cx, &ws, "the badge", |w, _| w.badges.get(&first) == Some(&Badge::Done { ok: false }));
+    cx.simulate_keystrokes("alt-1");
+    assert!(ws.read_with(cx, |w, _| w.badges.is_empty()), "looking at it clears it");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[gpui::test]
+fn shells_from_the_menu_keep_their_profile(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let profile = Profile {
+        id: "custom:Other".into(),
+        name: "Other".into(),
+        program: SHELL.into(),
+        args: vec![],
+        kind: ShellKind::Other,
+    };
+    cx.update(|_, cx| cx.global_mut::<AppState>().profiles = Arc::new(vec![profile.clone()]));
+    ws.update_in(cx, |w, window, cx| w.open_shell(profile, window, cx));
+    cx.simulate_keystrokes("ctrl-shift-d");
+    let saved = ws.read_with(cx, |w, cx| w.snapshot_for_test(cx).unwrap());
+    let json = serde_json::to_value(&saved.tabs[1].layout).unwrap();
+    assert_eq!(json["row"][2]["pane"]["profile"], "custom:Other", "splitting uses the same shell: {json}");
+}
+
+#[gpui::test]
+fn every_action_runs_without_a_window_manager(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "confirm_close = false");
+    for info in crate::bindings::ACTIONS {
+        // These leave the program: another window, the desktop's editor, real full screen.
+        if matches!(info.action, Action::NewWindow | Action::EditConfig | Action::Fullscreen) {
+            continue;
+        }
+        cx.simulate_keystrokes("ctrl-shift-t");
+        ws.update_in(cx, |w, window, cx| w.run(info.action, window, cx));
+        cx.run_until_parked();
+        ws.update_in(cx, |w, window, cx| w.close_overlay(window, cx));
+    }
+    assert!(!state(&ws, cx).0.is_empty());
+}
+
+trait NewWorkspace {
+    fn new_workspace(&mut self, start: Start, window: &mut gpui::Window) -> Entity<Workspace>;
+}
+
+impl NewWorkspace for gpui::App {
+    fn new_workspace(&mut self, start: Start, window: &mut gpui::Window) -> Entity<Workspace> {
+        use gpui::AppContext;
+        self.new(|cx| Workspace::new(start, window, cx))
+    }
+}
+
+impl Workspace {
+    fn snapshot_for_test(&self, cx: &gpui::App) -> Option<crate::session::WindowState> {
+        self.snapshot_with(None, cx)
+    }
+}

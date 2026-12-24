@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -45,14 +45,15 @@ pub struct WindowsWindowState {
     pub pending_surrogate: Option<u16>,
     pub last_reported_modifiers: Option<Modifiers>,
     pub last_reported_capslock: Option<Capslock>,
-    pub system_key_handled: bool,
+    /// accela patch: the key that was pressed after a dead key, see `handle_keydown_msg`.
+    pub composing_key: Option<PlatformInput>,
     pub hovered: bool,
-
-    pub renderer: DirectXRenderer,
 
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
     pub nc_button_pressed: Option<u32>,
+    /// accela patch: a frame came while none could be drawn; `Some(force_render)`.
+    pub missed_frame: Option<bool>,
 
     pub display: WindowsDisplay,
     fullscreen: Option<StyleAndBounds>,
@@ -61,10 +62,15 @@ pub struct WindowsWindowState {
 }
 
 pub(crate) struct WindowsWindowInner {
-    hwnd: HWND,
+    pub(crate) hwnd: HWND,
     pub(super) this: Weak<Self>,
     drop_target_helper: IDropTargetHelper,
     pub(crate) state: RefCell<WindowsWindowState>,
+    /// accela patch: not part of `state`, because drawing may deliver messages to the window (it
+    /// does under Wine, and DXGI reserves the right to) whose handlers need the state.
+    renderer: RefCell<DirectXRenderer>,
+    /// The size to use for the next frame, if the window was resized while drawing.
+    pending_drawable_size: Cell<Option<Size<DevicePixels>>>,
     pub(crate) system_settings: RefCell<WindowsSystemSettings>,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
@@ -74,18 +80,17 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: flume::Receiver<Runnable>,
     pub(crate) platform_window_handle: HWND,
+    pub(crate) frame_pacer: Arc<FramePacer>,
 }
 
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        directx_devices: &DirectXDevices,
         window_params: &CREATESTRUCTW,
         current_cursor: Option<HCURSOR>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
-        disable_direct_composition: bool,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -105,14 +110,11 @@ impl WindowsWindowState {
         };
         let border_offset = WindowBorderOffset::default();
         let restore_from_minimized = None;
-        let renderer = DirectXRenderer::new(hwnd, directx_devices, disable_direct_composition)
-            .context("Creating DirectX renderer")?;
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
         let last_reported_modifiers = None;
         let last_reported_capslock = None;
-        let system_key_handled = false;
         let hovered = false;
         let click_state = ClickState::new();
         let nc_button_pressed = None;
@@ -133,12 +135,12 @@ impl WindowsWindowState {
             pending_surrogate,
             last_reported_modifiers,
             last_reported_capslock,
-            system_key_handled,
+            composing_key: None,
             hovered,
-            renderer,
             click_state,
             current_cursor,
             nc_button_pressed,
+            missed_frame: None,
             display,
             fullscreen,
             initial_placement,
@@ -209,20 +211,26 @@ impl WindowsWindowInner {
     fn new(context: &mut WindowCreateContext, hwnd: HWND, cs: &CREATESTRUCTW) -> Result<Rc<Self>> {
         let state = RefCell::new(WindowsWindowState::new(
             hwnd,
-            &context.directx_devices,
             cs,
             context.current_cursor,
             context.display,
             context.min_size,
             context.appearance,
-            context.disable_direct_composition,
         )?);
+        let renderer = DirectXRenderer::new(
+            hwnd,
+            &context.directx_devices,
+            context.disable_direct_composition,
+        )
+        .context("Creating DirectX renderer")?;
 
         Ok(Rc::new_cyclic(|this| Self {
             hwnd,
             this: this.clone(),
             drop_target_helper: context.drop_target_helper.clone(),
             state,
+            renderer: RefCell::new(renderer),
+            pending_drawable_size: Cell::new(None),
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
             is_movable: context.is_movable,
@@ -231,6 +239,7 @@ impl WindowsWindowInner {
             validation_number: context.validation_number,
             main_receiver: context.main_receiver.clone(),
             platform_window_handle: context.platform_window_handle,
+            frame_pacer: context.frame_pacer.clone(),
             system_settings: RefCell::new(WindowsSystemSettings::new(context.display)),
         }))
     }
@@ -335,7 +344,7 @@ pub(crate) struct Callbacks {
     pub(crate) moved: Option<Box<dyn FnMut()>>,
     pub(crate) should_close: Option<Box<dyn FnMut() -> bool>>,
     pub(crate) close: Option<Box<dyn FnOnce()>>,
-    pub(crate) hit_test_window_control: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    pub(crate) hit_test_window_control: Option<HitTestWindowControl>,
     pub(crate) appearance_changed: Option<Box<dyn FnMut()>>,
 }
 
@@ -356,6 +365,7 @@ struct WindowCreateContext {
     appearance: WindowAppearance,
     disable_direct_composition: bool,
     directx_devices: DirectXDevices,
+    frame_pacer: Arc<FramePacer>,
 }
 
 impl WindowsWindow {
@@ -375,6 +385,7 @@ impl WindowsWindow {
             platform_window_handle,
             disable_direct_composition,
             directx_devices,
+            frame_pacer,
         } = creation_info;
         register_window_class(icon);
         let hide_title_bar = params
@@ -435,6 +446,7 @@ impl WindowsWindow {
             appearance,
             disable_direct_composition,
             directx_devices,
+            frame_pacer,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -610,6 +622,8 @@ impl PlatformWindow for WindowsWindow {
         detail: Option<&str>,
         answers: &[PromptButton],
     ) -> Option<Receiver<usize>> {
+        // accela patch: `None` makes gpui draw the prompt itself.
+        let task_dialog = task_dialog_indirect()?;
         let (done_tx, done_rx) = oneshot::channel();
         let msg = msg.to_string();
         let detail_string = detail.map(|detail| detail.to_string());
@@ -671,9 +685,15 @@ impl PlatformWindow for WindowsWindow {
 
                     config.pfCallback = None;
                     let mut res = std::mem::zeroed();
-                    let _ = TaskDialogIndirect(&config, Some(&mut res), None, None)
-                        .context("unable to create task dialog")
-                        .log_err();
+                    task_dialog(
+                        &config,
+                        &mut res,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                    .ok()
+                    .context("unable to create task dialog")
+                    .log_err();
 
                     if let Some(clicked) =
                         button_id_map.iter().position(|&button_id| button_id == res)
@@ -782,7 +802,13 @@ impl PlatformWindow for WindowsWindow {
     fn zoom(&self) {
         unsafe {
             if IsWindowVisible(self.0.hwnd).as_bool() {
-                ShowWindowAsync(self.0.hwnd, SW_MAXIMIZE).ok().log_err();
+                // accela patch: toggles, as documented and as on the other platforms.
+                let command = if self.is_maximized() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindowAsync(self.0.hwnd, command).ok().log_err();
             } else if let Some(status) = self.0.state.borrow_mut().initial_placement.as_mut() {
                 status.state = WindowOpenState::Maximized;
             }
@@ -803,6 +829,13 @@ impl PlatformWindow for WindowsWindow {
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.state.borrow_mut().callbacks.request_frame = Some(callback);
+        // A new window is dirty from the start, before anybody could call the waker.
+        self.0.frame_pacer.request(self.0.hwnd);
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let (frame_pacer, hwnd) = (self.0.frame_pacer.clone(), self.0.hwnd);
+        Some(Rc::new(move || frame_pacer.request(hwnd)))
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
@@ -833,7 +866,7 @@ impl PlatformWindow for WindowsWindow {
         self.0.state.borrow_mut().callbacks.close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(&self, callback: HitTestWindowControl) {
         self.0.state.borrow_mut().callbacks.hit_test_window_control = Some(callback);
     }
 
@@ -842,11 +875,44 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.0.state.borrow_mut().renderer.draw(scene).log_err();
+        if let Some(size) = self.0.pending_drawable_size.take() {
+            self.0.resize_drawable(size);
+        }
+        self.0.renderer.borrow_mut().draw(scene).log_err();
+    }
+
+    // accela patch: the next three did nothing on Windows. `window_control_area` is still the
+    // better way to build a title bar (snap layouts, touch); these are for everything else and
+    // have to be posted, because the system runs a modal loop that must not start in a callback.
+    fn start_window_move(&self) {
+        self.post_system_command(SC_MOVE | HTCAPTION);
+    }
+
+    fn start_window_resize(&self, edge: ResizeEdge) {
+        // SC_SIZE takes the edge in its low bits, numbered like WMSZ_*.
+        let edge = match edge {
+            ResizeEdge::Left => WMSZ_LEFT,
+            ResizeEdge::Right => WMSZ_RIGHT,
+            ResizeEdge::Top => WMSZ_TOP,
+            ResizeEdge::TopLeft => WMSZ_TOPLEFT,
+            ResizeEdge::TopRight => WMSZ_TOPRIGHT,
+            ResizeEdge::Bottom => WMSZ_BOTTOM,
+            ResizeEdge::BottomLeft => WMSZ_BOTTOMLEFT,
+            ResizeEdge::BottomRight => WMSZ_BOTTOMRIGHT,
+        };
+        self.post_system_command(SC_SIZE | edge);
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let this = self.0.clone();
+        self.0
+            .executor
+            .spawn(async move { this.run_window_menu(position) })
+            .detach();
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.0.state.borrow().renderer.sprite_atlas()
+        self.0.renderer.borrow().sprite_atlas()
     }
 
     fn get_raw_handle(&self) -> HWND {
@@ -854,11 +920,87 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.0.state.borrow().renderer.gpu_specs().log_err()
+        self.0.renderer.borrow().gpu_specs().log_err()
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         // There is no such thing on Windows.
+    }
+}
+
+impl WindowsWindow {
+    fn post_system_command(&self, command: u32) {
+        unsafe {
+            // The mouse is captured since the button went down, which would starve the modal loop.
+            ReleaseCapture().log_err();
+            PostMessageW(
+                Some(self.0.hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(command as usize),
+                LPARAM(0),
+            )
+            .log_err();
+        }
+    }
+}
+
+impl WindowsWindowInner {
+    pub(crate) fn resize_drawable(&self, size: Size<DevicePixels>) {
+        if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
+            renderer.resize(size).log_err();
+        } else {
+            self.pending_drawable_size.set(Some(size));
+        }
+    }
+
+    pub(crate) fn recover_from_device_lost(&self, devices: &DirectXDevices) {
+        self.renderer.borrow_mut().handle_device_lost(devices);
+    }
+
+    /// Opens the system menu at a position in the window and waits for a choice.
+    fn run_window_menu(&self, position: Point<Pixels>) {
+        let (maximized, scale_factor) = {
+            let state = self.state.borrow();
+            (state.is_maximized(), state.scale_factor)
+        };
+        let mut point = POINT {
+            x: position.x.scale(scale_factor).0 as i32,
+            y: position.y.scale(scale_factor).0 as i32,
+        };
+        unsafe {
+            let menu = GetSystemMenu(self.hwnd, false);
+            if menu.is_invalid() {
+                return;
+            }
+            for (item, enabled) in [
+                (SC_RESTORE, maximized),
+                (SC_MOVE, !maximized),
+                (SC_SIZE, !maximized),
+                (SC_MAXIMIZE, !maximized),
+            ] {
+                let state = if enabled { MF_ENABLED } else { MF_GRAYED };
+                let _ = EnableMenuItem(menu, item, MF_BYCOMMAND | state);
+            }
+            ClientToScreen(self.hwnd, &mut point).ok().log_err();
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                None,
+                self.hwnd,
+                None,
+            );
+            if command.0 != 0 {
+                PostMessageW(
+                    Some(self.hwnd),
+                    WM_SYSCOMMAND,
+                    WPARAM(command.0 as usize),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
+        }
     }
 }
 
@@ -1248,6 +1390,22 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     Ok(())
 }
 
+type TaskDialogIndirectFn =
+    unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut BOOL) -> HRESULT;
+
+/// accela patch: only comctl32 version 6 has this function, and only a program with a manifest
+/// gets that version. Linking to it kept anything without one (every test executable) from even
+/// starting on Windows.
+fn task_dialog_indirect() -> Option<TaskDialogIndirectFn> {
+    unsafe {
+        let comctl32 = GetModuleHandleW(w!("comctl32.dll"))
+            .or_else(|_| LoadLibraryExW(w!("comctl32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32))
+            .ok()?;
+        let function = GetProcAddress(comctl32, s!("TaskDialogIndirect"))?;
+        Some(std::mem::transmute::<_, TaskDialogIndirectFn>(function))
+    }
+}
+
 fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: WindowBorderOffset) -> RECT {
     // NOTE:
     // The reason we're not using `AdjustWindowRectEx()` here is
@@ -1332,8 +1490,12 @@ fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32
             .log_err()
         {
             let func_name = PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr() as *const u8);
-            let set_window_composition_attribute: SetWindowCompositionAttributeType =
-                std::mem::transmute(GetProcAddress(user32, func_name));
+            // accela patch: undocumented, so it may not be there; upstream called a null pointer.
+            let Some(function) = GetProcAddress(user32, func_name) else {
+                return;
+            };
+            let set_window_composition_attribute =
+                std::mem::transmute::<_, SetWindowCompositionAttributeType>(function);
             let mut color = color.unwrap_or_default();
             let is_acrylic = state == 4;
             if is_acrylic && color.3 == 0 {

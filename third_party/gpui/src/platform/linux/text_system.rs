@@ -196,7 +196,11 @@ impl CosmicTextSystemState {
         for bytes in fonts {
             match bytes {
                 Cow::Borrowed(embedded_font) => {
-                    db.load_font_data(embedded_font.to_vec());
+                    // accela patch: read embedded fonts from the binary instead of copying
+                    // them to the heap (4 MB for ours).
+                    db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
+                        embedded_font,
+                    )));
                 }
                 Cow::Owned(bytes) => {
                     db.load_font_data(bytes);
@@ -234,6 +238,9 @@ impl CosmicTextSystemState {
             let allowed_bad_font_names = [
                 "SegoeFluentIcons", // NOTE: Segoe fluent icons postscript name is inconsistent
                 "Segoe Fluent Icons",
+                // accela patch: our icon font has no letters either; without this, asking for
+                // it by name deletes it.
+                "SymbolsNFM",
             ];
 
             if font.as_swash().charmap().map('m') == 0

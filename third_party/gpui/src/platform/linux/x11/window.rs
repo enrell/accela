@@ -6,8 +6,8 @@ use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowKind, WindowParams, X11ClientStatePtr, px, size,
+    Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowParams, X11ClientStatePtr, px, size,
 };
 
 use blade_graphics as gpu;
@@ -32,7 +32,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{FrameScheduler, X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -287,6 +287,7 @@ pub(crate) struct X11WindowStatePtr {
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
+    pub(crate) frames: Rc<FrameScheduler>,
 }
 
 impl rwh::HasWindowHandle for RawWindow {
@@ -395,6 +396,7 @@ impl X11WindowState {
         scale_factor: f32,
         appearance: WindowAppearance,
         parent_window: Option<xproto::Window>,
+        wsi_connection: &Rc<XCBConnection>,
     ) -> anyhow::Result<Self> {
         let x_screen_index = params
             .display_id
@@ -645,7 +647,7 @@ impl X11WindowState {
             let renderer = {
                 let raw_window = RawWindow {
                     connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        xcb,
+                        wsi_connection,
                     ) as *mut _,
                     screen_id: x_screen_index,
                     window_id: x_window,
@@ -704,6 +706,19 @@ impl X11WindowState {
         }
 
         setup_result
+    }
+
+    /// Everything that `property_notify` may change.
+    fn window_state(&self) -> ([bool; 4], Option<Tiling>) {
+        (
+            [
+                self.fullscreen,
+                self.maximized_vertical,
+                self.maximized_horizontal,
+                self.hidden,
+            ],
+            self.edge_constraints.as_ref().map(|c| c.to_tiling()),
+        )
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -774,6 +789,8 @@ impl X11Window {
         scale_factor: f32,
         appearance: WindowAppearance,
         parent_window: Option<xproto::Window>,
+        wsi_connection: &Rc<XCBConnection>,
+        frames: Rc<FrameScheduler>,
     ) -> anyhow::Result<Self> {
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
@@ -790,10 +807,12 @@ impl X11Window {
                 scale_factor,
                 appearance,
                 parent_window,
+                wsi_connection,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
             x_window,
+            frames,
         };
 
         let state = ptr.state.borrow_mut();
@@ -897,11 +916,25 @@ impl X11WindowStatePtr {
     }
 
     pub fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow_mut();
+        let before = state.window_state();
         if event.atom == state.atoms._NET_WM_STATE {
             self.set_wm_properties(state)?;
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
+        } else {
+            return Ok(());
+        }
+
+        // accela patch: what the window looks like depends on these (`window_decorations`,
+        // `is_maximized`), and they often arrive after the resize that goes with them.
+        let state = self.state.borrow();
+        if state.window_state() != before {
+            let (size, scale_factor) = (state.content_size(), state.scale_factor);
+            drop(state);
+            if let Some(resize) = &mut self.callbacks.borrow_mut().resize {
+                resize(size, scale_factor);
+            }
         }
         Ok(())
     }
@@ -1435,6 +1468,11 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().request_frame = Some(callback);
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let frames = self.0.frames.clone();
+        Some(Rc::new(move || frames.request()))
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> crate::DispatchEventResult>) {
         self.0.callbacks.borrow_mut().input = Some(callback);
     }
@@ -1463,8 +1501,7 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-    }
+    fn on_hit_test_window_control(&self, _callback: crate::HitTestWindowControl) {}
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);

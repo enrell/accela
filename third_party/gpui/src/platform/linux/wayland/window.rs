@@ -1,5 +1,5 @@
 use std::{
-    cell::{Ref, RefCell, RefMut},
+    cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
     ptr::NonNull,
     rc::Rc,
@@ -7,13 +7,17 @@ use std::{
 };
 
 use blade_graphics as gpu;
+use calloop::{
+    LoopHandle,
+    timer::{TimeoutAction, Timer},
+};
 use collections::HashMap;
 use futures::channel::oneshot::Receiver;
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
-use wayland_client::{Proxy, protocol::wl_surface};
+use wayland_client::{Proxy, QueueHandle, protocol::wl_surface};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -28,7 +32,7 @@ use crate::{
     AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, Output, Pixels,
     PlatformDisplay, PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions,
     ResizeEdge, Size, Tiling, WaylandClientStatePtr, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowControls, WindowDecorations, WindowParams, px, size,
+    WindowBounds, WindowControls, WindowDecorations, WindowParams, px, size,
 };
 use crate::{
     Capslock,
@@ -111,8 +115,9 @@ pub struct WaylandWindowState {
     hovered: bool,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
-    /// accela patch: a frame callback is requested and not yet delivered.
-    frame_pending: bool,
+    /// accela patch: the last configure that `resize_throttle` put off. Upstream dropped it, and
+    /// the window stayed behind the pointer until the next one.
+    throttled_configure: Option<u32>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -122,6 +127,55 @@ pub struct WaylandWindowState {
 pub struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
     callbacks: Rc<RefCell<Callbacks>>,
+    frames: Rc<FrameScheduler>,
+}
+
+/// accela patch: decides when a window draws. Upstream re-armed the frame callback on every frame,
+/// so a visible window woke up at the refresh rate for as long as it existed. Now the window asks
+/// for a frame when it becomes dirty. The first one after a pause is drawn right away; from then on
+/// the compositor's callbacks set the pace.
+pub(crate) struct FrameScheduler {
+    surface: wl_surface::WlSurface,
+    queue: QueueHandle<WaylandClientStatePtr>,
+    loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
+    /// Nothing may be drawn before the first configure event.
+    is_configured: Cell<bool>,
+    requested: Cell<bool>,
+    /// The compositor hasn't answered the callback of our last frame yet: it isn't ready for
+    /// another one, or the window is hidden.
+    callback_pending: Cell<bool>,
+    is_scheduled: Cell<bool>,
+}
+
+impl FrameScheduler {
+    /// Asks for one frame. Doesn't need the window's state, which may be borrowed by whoever is
+    /// changing the window.
+    fn request(self: &Rc<Self>) {
+        self.requested.set(true);
+        if !self.is_configured.get() || self.callback_pending.get() || self.is_scheduled.get() {
+            return;
+        }
+        // Not from here: the caller is in the middle of updating the window. And not with
+        // `insert_idle`, whose callbacks only run after the next event if one of them adds another.
+        let this = self.clone();
+        let timer = self
+            .loop_handle
+            .insert_source(Timer::immediate(), move |_, _, client| {
+                this.is_scheduled.set(false);
+                let window = client.window(&this.surface.id());
+                if let Some(window) = window
+                    && this.requested.get()
+                    && !this.callback_pending.get()
+                {
+                    window.frame();
+                }
+                TimeoutAction::Drop
+            });
+        match timer {
+            Ok(_) => self.is_scheduled.set(true),
+            Err(error) => log::error!("Failed to schedule a frame: {error}"),
+        }
+    }
 }
 
 impl WaylandWindowState {
@@ -183,7 +237,7 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
-            frame_pending: false,
+            throttled_configure: None,
             client,
             appearance,
             handle,
@@ -283,6 +337,7 @@ impl WaylandWindow {
         params: WindowParams,
         appearance: WindowAppearance,
         parent: Option<XdgToplevel>,
+        loop_handle: LoopHandle<'static, WaylandClientStatePtr>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let xdg_surface = globals
@@ -315,7 +370,17 @@ impl WaylandWindow {
             .as_ref()
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
+        let frames = Rc::new(FrameScheduler {
+            surface: surface.clone(),
+            queue: globals.qh.clone(),
+            loop_handle,
+            is_configured: Cell::new(false),
+            requested: Cell::new(false),
+            callback_pending: Cell::new(false),
+            is_scheduled: Cell::new(false),
+        });
         let this = Self(WaylandWindowStatePtr {
+            frames,
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
                 surface.clone(),
@@ -356,37 +421,35 @@ impl WaylandWindowStatePtr {
         Rc::ptr_eq(&self.state, &other.state)
     }
 
-    /// accela patch: frame callbacks are no longer re-armed unconditionally (that woke the
-    /// app at the display refresh rate forever, even with nothing to draw). The window
-    /// asks for one through [`Self::request_frame_callback`] whenever it becomes dirty.
-    pub fn frame(&self) {
+    /// The compositor is ready for the next frame.
+    pub fn frame_callback_done(&self) {
+        self.frames.callback_pending.set(false);
         let mut state = self.state.borrow_mut();
-        state.frame_pending = false;
         state.resize_throttle = false;
+        let throttled_configure = state.throttled_configure.take();
         drop(state);
+        if let Some(serial) = throttled_configure {
+            self.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+        }
+
+        if self.frames.requested.get() {
+            self.frame();
+        }
+    }
+
+    fn frame(&self) {
+        self.frames.requested.set(false);
+        // Goes out with the commit at the end of the frame, which happens even if there turns out
+        // to be nothing to draw.
+        self.frames.callback_pending.set(true);
+        self.frames
+            .surface
+            .frame(&self.frames.queue, self.frames.surface.id());
 
         let mut cb = self.callbacks.borrow_mut();
         if let Some(fun) = cb.request_frame.as_mut() {
             fun(Default::default());
         }
-    }
-
-    /// Ask the compositor for a frame callback, unless one is already pending.
-    pub fn request_frame_callback(&self) {
-        let Ok(mut state) = self.state.try_borrow_mut() else {
-            // GPUI releases the window state before running app code, so this shouldn't
-            // happen; if it does, the next input/configure event will request a frame.
-            if std::env::var_os("ACCELA_DEBUG_FRAMES").is_some() {
-                eprintln!("accela: frame wake while window state is borrowed");
-            }
-            return;
-        };
-        if state.frame_pending {
-            return;
-        }
-        state.frame_pending = true;
-        state.surface.frame(&state.globals.qh, state.surface.id());
-        state.surface.commit();
     }
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
@@ -407,16 +470,22 @@ impl WaylandWindowStatePtr {
                 let mut state = self.state.borrow_mut();
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
+                    // Limit interactive resizes to once per vblank
+                    if configure.resizing && state.resize_throttle {
+                        state.in_progress_configure = Some(configure);
+                        state.throttled_configure = Some(serial);
+                        return;
+                    }
+                    state.throttled_configure = None;
+                    state.resize_throttle = configure.resizing;
                     let got_unmaximized = state.maximized && !configure.maximized;
+                    // accela patch: these change what the window looks like (`window_decorations`,
+                    // `is_maximized`) even when its size stays the same.
+                    let has_changed_state = (state.fullscreen, state.maximized, state.tiling)
+                        != (configure.fullscreen, configure.maximized, configure.tiling);
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
-                    // Limit interactive resizes to once per vblank
-                    if configure.resizing && state.resize_throttle {
-                        return;
-                    } else if configure.resizing {
-                        state.resize_throttle = true;
-                    }
                     if !configure.fullscreen && !configure.maximized {
                         configure.size = if got_unmaximized {
                             Some(state.window_bounds.size)
@@ -433,6 +502,16 @@ impl WaylandWindowStatePtr {
                     drop(state);
                     if let Some(size) = configure.size {
                         self.resize(size);
+                    }
+                    if has_changed_state
+                        && let Some(appearance_changed) =
+                            self.callbacks.borrow_mut().appearance_changed.as_mut()
+                    {
+                        appearance_changed();
+                    }
+                    if configure.resizing {
+                        // Whatever happens, there has to be a callback to end `resize_throttle`.
+                        self.frames.request();
                     }
                 }
             }
@@ -458,6 +537,7 @@ impl WaylandWindowStatePtr {
             if request_frame_callback {
                 state.acknowledged_first_configure = true;
                 drop(state);
+                self.frames.is_configured.set(true);
                 self.frame();
             }
         }
@@ -1003,8 +1083,8 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
-        let this = self.0.clone();
-        Some(Rc::new(move || this.request_frame_callback()))
+        let frames = self.0.frames.clone();
+        Some(Rc::new(move || frames.request()))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -1039,8 +1119,7 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().close = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-    }
+    fn on_hit_test_window_control(&self, _callback: crate::HitTestWindowControl) {}
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().appearance_changed = Some(callback);

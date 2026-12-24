@@ -1156,15 +1156,17 @@ impl Window {
         });
         platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
-            Box::new(move || {
+            Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(&hitbox.id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
+                        // accela patch: the topmost area wins, so buttons may be inside of a
+                        // draggable title bar.
+                        let areas = &window.rendered_frame.window_control_hitboxes;
+                        let hit_test = window.rendered_frame.hit_test(position);
+                        hit_test.ids.iter().find_map(|id| {
+                            let (area, _) = areas.iter().find(|(_, hitbox)| hitbox.id == *id)?;
+                            Some(*area)
+                        })
                     })
                     .log_err()
                     .unwrap_or(None)

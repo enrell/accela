@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=accela
+GenericName=Terminal
+Comment=Fast GPU terminal with tabs in a sidebar
+Exec=accela
+Icon=accela
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;console;
+StartupNotify=true
+StartupWMClass=accela
+X-TerminalArgExec=-e
+X-TerminalArgDir=--working-directory
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=accela --window
