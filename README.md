@@ -50,7 +50,7 @@ Windows 10 1809 or later, x64 or ARM64. From the [latest release](https://github
 
 - `accela-v*-setup.exe` installs for your user, without administrator rights: Start Menu,
   "Open in accela" in the folder menu, and `accela` in PATH.
-- `accela-v*-windows-msvc.zip` is portable: unpack and run `accela.exe`. `install.ps1` inside
+- `accela-v*-windows-msvc.zip` is portable: unpack and run `accela.exe`. `install.cmd` inside
   does what the installer does.
 
 Both bring Microsoft's current console host (`conpty.dll`, `OpenConsole.exe`), so images,
@@ -151,6 +151,9 @@ bind = ctrl+shift+w none
 # More entries for the new-tab menu
 profile = Python: python3 -q
 ```
+
+If accela ever crashes, the reason is in `crash.log`, in `~/.local/state/accela` or
+`%LOCALAPPDATA%\accela`.
 
 On Linux `gpu` chooses between the GPUs of a hybrid laptop (`auto` is the integrated one), and
 so it does on Windows.
