@@ -297,7 +297,7 @@ fn gpu_vendors() -> Vec<u32> {
 fn select_gpu(config: &Config) {
     if cfg!(windows) {
         let name = match config.gpu {
-            config::Gpu::Auto => "integrated",
+            config::Gpu::Auto => "display",
             config::Gpu::Discrete => "discrete",
             config::Gpu::Any => "any",
         };

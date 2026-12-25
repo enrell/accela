@@ -472,7 +472,7 @@ pub static SETTINGS: &[Setting] = &[
         0.0..86400.0,
         5.0
     ),
-    pick!(Behavior, gpu, Gpu, "GPU", "auto prefers the integrated one, which saves battery; needs a restart"),
+    pick!(Behavior, gpu, Gpu, "GPU", "auto follows the monitor (Linux: the integrated one); needs a restart"),
     color!("foreground", "Text color", "Overrides the theme", colors.foreground),
     color!("background", "Background color", "Overrides the theme", colors.background),
     color!("cursor", "Cursor color", "Overrides the theme", colors.cursor),

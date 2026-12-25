@@ -27,7 +27,8 @@ after a pause is drawn at once; the ones that follow keep the pace of the displa
 - Falls back instead of failing: no DirectComposition, no font sets, no ICU, no comctl32 6, old
   shader compilers (`portable_shaders.rs`). Wine needs all of these; Windows needs some of them on
   stripped-down installations. Losing the GPU device is survived more often.
-- `ACCELA_GPU` = `integrated` (default) | `discrete` | `any` picks the adapter.
+- `ACCELA_GPU` = `display` (default: the one the primary monitor is plugged into) | `integrated` |
+  `discrete` | `any` picks the adapter.
 - Tasks run on the Win32 thread pool rather than the WinRT one, and are never dropped.
 - Translucent layers blend like on the other platforms.
 - DLLs are loaded from the system directory only.

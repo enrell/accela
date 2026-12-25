@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use util::ResultExt;
 use windows::Win32::{
-    Foundation::HMODULE,
+    Foundation::{HMODULE, POINT},
     Graphics::{
         Direct3D::{
             D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
@@ -19,6 +19,7 @@ use windows::Win32::{
             DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
             DXGI_GPU_PREFERENCE_UNSPECIFIED, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
         },
+        Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
     },
 };
 use windows::core::Interface;
@@ -122,30 +123,60 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
     unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
 }
 
-/// accela patch: `ACCELA_GPU` = `integrated` (the default) | `discrete` | `any`. Drawing text
-/// doesn't need the big GPU of a hybrid laptop, and waking it costs watts and a second at startup.
+/// accela patch: `ACCELA_GPU` = `display` (the default) | `integrated` | `discrete` | `any`.
+///
+/// `display` is the GPU the primary monitor is plugged into: with any other one, every frame is
+/// copied between the two before it is shown. On most hybrid laptops that is the integrated GPU,
+/// which is also what is tried next: drawing text doesn't need the big one, and waking it costs
+/// watts and a second at startup.
+fn follows_display(value: Option<&str>) -> bool {
+    !matches!(value, Some("integrated" | "discrete" | "any"))
+}
+
+/// The order in which Windows lists the adapters.
 fn gpu_preference(value: Option<&str>) -> DXGI_GPU_PREFERENCE {
     match value {
         Some("discrete") => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
         Some("any") => DXGI_GPU_PREFERENCE_UNSPECIFIED,
-        Some("integrated") | None => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+        Some("display" | "integrated") | None => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
         Some(other) => {
-            log::warn!("ACCELA_GPU={other}: expected integrated, discrete or any");
+            log::warn!("ACCELA_GPU={other}: expected display, integrated, discrete or any");
             DXGI_GPU_PREFERENCE_MINIMUM_POWER
         }
     }
 }
 
+/// Whether `monitor` is plugged into `adapter`.
+fn drives(adapter: &IDXGIAdapter1, monitor: HMONITOR) -> bool {
+    (0..)
+        .map_while(|index| unsafe { adapter.EnumOutputs(index) }.ok())
+        .filter_map(|output| unsafe { output.GetDesc() }.ok())
+        .any(|desc| desc.AttachedToDesktop.as_bool() && desc.Monitor == monitor)
+}
+
+/// `items` with the ones that are `preferred` first, otherwise in the same order.
+fn preferred_first<T>(items: Vec<T>, preferred: impl Fn(&T) -> bool) -> Vec<T> {
+    let (mut first, rest): (Vec<T>, Vec<T>) = items.into_iter().partition(preferred);
+    first.extend(rest);
+    first
+}
+
 /// The first adapter that works in order of preference; software rendering only as a last resort.
 fn get_adapter(dxgi_factory: &IDXGIFactory6, debug_layer_available: bool) -> Result<IDXGIAdapter1> {
-    let preference = gpu_preference(std::env::var("ACCELA_GPU").ok().as_deref());
-    let adapters = (0..)
+    let choice = std::env::var("ACCELA_GPU").ok();
+    let preference = gpu_preference(choice.as_deref());
+    let mut adapters: Vec<IDXGIAdapter1> = (0..)
         .map_while(|index| unsafe {
             dxgi_factory
                 .EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, preference)
                 .ok()
         })
-        .chain((0..).map_while(|index| unsafe { dxgi_factory.EnumAdapters1(index).ok() }));
+        .chain((0..).map_while(|index| unsafe { dxgi_factory.EnumAdapters1(index).ok() }))
+        .collect();
+    if follows_display(choice.as_deref()) {
+        let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        adapters = preferred_first(adapters, |adapter| drives(adapter, primary));
+    }
 
     let mut software = None;
     for adapter in adapters {
@@ -251,6 +282,43 @@ fn get_device(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_choice_ignores_the_display() {
+        for value in [None, Some("display"), Some("nonsense")] {
+            assert!(follows_display(value), "{value:?}");
+        }
+        for value in ["integrated", "discrete", "any"] {
+            assert!(!follows_display(Some(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn the_adapter_of_the_display_goes_first_and_the_rest_keep_their_order() {
+        let order =
+            |display: &str| preferred_first(vec!["intel", "amd", "warp"], |a| *a == display);
+        assert_eq!(order("amd"), ["amd", "intel", "warp"]);
+        assert_eq!(order("intel"), ["intel", "amd", "warp"]);
+        assert_eq!(order("none"), ["intel", "amd", "warp"]);
+    }
+
+    #[test]
+    fn the_chosen_adapter_drives_the_primary_monitor() {
+        // Only where some hardware adapter does: not on a server or over remote desktop.
+        let factory = get_dxgi_factory(false).unwrap();
+        let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let hardware = |a: &IDXGIAdapter1| {
+            let flags = unsafe { a.GetDesc1() }.unwrap().Flags;
+            flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                && get_device(a, None, None, false).is_ok()
+        };
+        let any = (0..)
+            .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
+            .any(|a| hardware(&a) && drives(&a, primary));
+        if any && follows_display(std::env::var("ACCELA_GPU").ok().as_deref()) {
+            assert!(drives(&get_adapter(&factory, false).unwrap(), primary));
+        }
+    }
 
     #[test]
     fn gpu_preference_defaults_to_the_low_power_adapter() {

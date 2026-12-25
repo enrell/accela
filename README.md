@@ -155,8 +155,9 @@ profile = Python: python3 -q
 If accela ever crashes, the reason is in `crash.log`, in `~/.local/state/accela` or
 `%LOCALAPPDATA%\accela`.
 
-On Linux `gpu` chooses between the GPUs of a hybrid laptop (`auto` is the integrated one), and
-so it does on Windows.
+`gpu` chooses between the GPUs of a computer with two. On Linux `auto` is the integrated one; on
+Windows it is the one the main monitor is plugged into, because drawing on the other means copying
+every frame between them. `gpu = discrete` picks the fast one.
 
 ### Shell integration
 
