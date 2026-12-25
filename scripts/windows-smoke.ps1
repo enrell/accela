@@ -40,10 +40,19 @@ function Save-Screen($name) {
     Write-Host "SCREEN $name $([Convert]::ToBase64String($jpeg.ToArray()))"
     $g.Dispose(); $bmp.Dispose()
 }
+# Why it died, when it did: how it left, what it said, and what Windows noted.
+function Show-Evidence {
+    $app.Refresh()
+    Write-Host "accela $($app.Id): exited $($app.HasExited), code $(if ($app.HasExited) { '0x{0:x8}' -f $app.ExitCode })"
+    Get-Content (Join-Path $Out 'stderr.txt') -ErrorAction SilentlyContinue | Write-Host
+    Start-Sleep 3
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $started } -ErrorAction SilentlyContinue |
+        Where-Object Message -match 'accela' | ForEach-Object { Write-Host "$($_.ProviderName) $($_.Id): $($_.Message)" }
+}
 function Wait-For($what, $seconds, [scriptblock] $cond) {
     $end = (Get-Date).AddSeconds($seconds)
     while (-not (& $cond)) {
-        if ((Get-Date) -gt $end) { Save-Screen 'failure'; throw "timed out waiting for $what" }
+        if ((Get-Date) -gt $end) { Save-Screen 'failure'; Show-Evidence; throw "timed out waiting for $what" }
         Start-Sleep -Milliseconds 100
     }
     Write-Host "ok: $what"
@@ -54,7 +63,13 @@ function Send-Keys($keys) {
     [System.Windows.Forms.SendKeys]::SendWait($keys)
 }
 
+# The runner's own console must not be in the way of the keyboard.
+(New-Object -ComObject Shell.Application).MinimizeAll()
+$env:RUST_BACKTRACE = '1'
+$started = Get-Date
 $app = Start-Process $Exe -PassThru -RedirectStandardError (Join-Path $Out 'stderr.txt')
+# Asked for now, or the exit code is lost.
+$null = $app.Handle
 try {
     Wait-For 'a window' 30 { $app.Refresh(); if ($app.HasExited) { throw "exited with $($app.ExitCode)" }; $app.MainWindowHandle -ne 0 }
     Wait-For 'the shell' 30 { Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object Name -match 'pwsh|powershell|cmd' }

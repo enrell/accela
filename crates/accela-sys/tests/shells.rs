@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// Generous: Windows PowerShell's first start on a cold CI machine has taken over 30 seconds.
+const TIMEOUT: Duration = Duration::from_secs(90);
 
 /// A home directory with a space and a non-ASCII character in its name, removed at the end.
 struct Home {
