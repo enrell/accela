@@ -69,8 +69,17 @@ try {
     Wait-For 'typing to reach the shell' 20 { Test-Path $proof }
 
     # A second launch hands over to the first and leaves.
-    $second = Start-Process $Exe -PassThru -ArgumentList '-d', 'C:\Windows'
-    Wait-For 'the second launch to leave' 15 { $second.HasExited }
+    $second = Start-Process $Exe -PassThru -ArgumentList '-d', 'C:\Windows' -RedirectStandardError (Join-Path $Out 'second.txt')
+    try {
+        Wait-For 'the second launch to leave' 15 { $second.HasExited }
+    } catch {
+        $second.Refresh()
+        Write-Host "second launch: window $($second.MainWindowHandle), cpu $($second.TotalProcessorTime), threads $($second.Threads.Count)"
+        Get-Content (Join-Path $Out 'second.txt') | Write-Host
+        Get-Process accela | Format-Table Id, MainWindowHandle, StartTime, CPU | Out-String | Write-Host
+        $second.Kill()
+        throw
+    }
     Wait-For 'its tab' 15 { @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)" | Where-Object Name -match 'pwsh|powershell|cmd').Count -ge 2 }
     Start-Sleep 3
     Save-Screen '2-two-tabs'
