@@ -117,8 +117,10 @@ try {
     # WM_CLOSE, what the close button and Alt+F4 send.
     [Native]::PostMessage($app.MainWindowHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Wait-For 'a clean exit' 15 { $app.HasExited }
-    if (-not (Test-Path (Join-Path $home_ 'session.json'))) { throw 'the session was not saved' }
-    Write-Host 'ok: session saved'
+    # (session-admin.json when run as administrator, as on CI.)
+    $saved = @(Get-ChildItem $home_ -Filter 'session*.json')
+    if (-not $saved) { throw 'the session was not saved' }
+    Write-Host "ok: session saved in $($saved.Name)"
 } finally {
     if (-not $app.HasExited) { $app.Kill() }
     Get-Content (Join-Path $Out 'stderr.txt') -ErrorAction SilentlyContinue

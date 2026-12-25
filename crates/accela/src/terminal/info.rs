@@ -57,7 +57,11 @@ impl PaneInfo {
     /// The second line in the sidebar: what the title above it (`shown`) doesn't already say.
     pub fn subtitle(&self, shown: &str) -> String {
         let path = self.path();
-        let parent = path.trim_end_matches(['/', '\\']).rfind(['/', '\\']).map(|i| &path[..i.max(1)]);
+        // The root keeps its separator: `C:` alone means something else.
+        let parent = path.trim_end_matches(['/', '\\']).rfind(['/', '\\']).map(|i| {
+            let root = i == 0 || path[..i].ends_with(':');
+            &path[..if root { i + 1 } else { i }]
+        });
         let rest = if shown == self.place() { parent.unwrap_or("") } else { &path };
         let path = paths::shorten_path(rest, 34);
         match &self.host {
@@ -375,6 +379,8 @@ mod tests {
         assert_eq!(idle.subtitle("server logs"), "/srv/www/site", "a name of its own says nothing about where");
         let root = PaneInfo { title: "/".into(), ..at("/") };
         assert_eq!(root.subtitle(&root.title), "");
+        let windows = PaneInfo { title: "Windows".into(), cwd: Some(r"C:\Windows".into()), ..Default::default() };
+        assert_eq!(windows.subtitle(&windows.title), r"C:\");
         assert!(is_local("localhost") && is_local("") && is_local(&hostname()));
         assert!(!is_local("some-other-machine.example"));
     }

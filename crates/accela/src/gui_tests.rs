@@ -55,7 +55,25 @@ fn wait_until(
         if ws.read_with(cx, |w, cx| cond(w, cx)) {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        if start.elapsed() >= Duration::from_secs(20) {
+            let dump: Vec<String> = ws.read_with(cx, |w, cx| {
+                w.tabs
+                    .list()
+                    .iter()
+                    .map(|t| {
+                        let v = w.view(t.focused).unwrap().read(cx);
+                        format!(
+                            "{:?} {:?} screen={:?}",
+                            t.id,
+                            v.info(),
+                            v.screen_text().iter().filter(|l| !l.is_empty()).collect::<Vec<_>>()
+                        )
+                    })
+                    .collect()
+            });
+            let badges = ws.read_with(cx, |w, _| format!("{:?} active={:?}", w.badges, w.tabs.active_id()));
+            panic!("timed out waiting for {what}: {badges}\n{}", dump.join("\n"));
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -217,6 +235,8 @@ fn renaming_a_tab(cx: &mut TestAppContext) {
     let id = ws.read_with(cx, |w, _| w.tabs.active_id().unwrap());
     let title =
         |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |w, cx| w.tab_title(id, cx).to_string());
+    // Once the shell's directory is known; until then the tab has no name of its own.
+    wait_until(cx, &ws, "the automatic title", |w, cx| w.tab_title(id, cx) != "accela");
     let automatic = title(&ws, cx);
     cx.simulate_keystrokes("ctrl-shift-r");
     cx.simulate_input("api server");
@@ -350,7 +370,8 @@ fn closing_asks_when_something_is_running(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-shift-t");
     let pane = focused(&ws, cx);
     enter(cx, "sleep 1000");
-    wait_until(cx, &ws, "sleep to start", |w, cx| !w.view(pane).unwrap().read(cx).running_programs().is_empty());
+    // (Between fork and exec the child still looks like the shell.)
+    wait_until(cx, &ws, "sleep to start", |w, cx| w.view(pane).unwrap().read(cx).running_programs() == ["sleep 1000"]);
     cx.simulate_keystrokes("ctrl-shift-w");
     let detail = ws.read_with(cx, |w, _| match &w.overlay {
         Some(Overlay::Dialog(d)) => d.detail.clone().unwrap(),
@@ -396,11 +417,15 @@ fn commands_show_up_in_the_sidebar(cx: &mut TestAppContext) {
     let pane = focused(&ws, cx);
     let info = move |w: &Workspace, cx: &gpui::App| w.info(pane, cx).unwrap().clone();
     wait_until(cx, &ws, "the prompt", |w, cx| info(w, cx).title == "tmp");
-    // `read` keeps the shell busy until something is typed.
-    enter(cx, "read answer; false");
+    // `read` keeps the shell busy until something is typed. The echo says it is about to,
+    // with the terminal back in the mode where a line ends.
+    enter(cx, "echo reading; read answer; false");
     wait_until(cx, &ws, "the command in the title", |w, cx| {
         let i = info(w, cx);
-        i.status == Status::Running && i.title == "read answer; false"
+        i.status == Status::Running && i.title == "echo reading; read answer; false"
+    });
+    wait_until(cx, &ws, "read", |w, cx| {
+        w.view(pane).is_some_and(|v| v.read(cx).screen_text().iter().any(|l| l.trim_end() == "reading"))
     });
     // It ends while another tab is in front: that leaves a badge.
     let v = view(&ws, cx, pane);
@@ -545,6 +570,9 @@ fn clicking_a_tab_opens_it_and_renaming_shows_a_field(cx: &mut TestAppContext) {
 fn the_search_bar_keeps_keys_from_the_program(cx: &mut TestAppContext) {
     let (ws, cx) = open(cx, "");
     let pane = focused(&ws, cx);
+    wait_until(cx, &ws, "the prompt", |w, cx| {
+        w.view(pane).is_some_and(|v| v.read(cx).screen_text().iter().any(|l| !l.trim().is_empty()))
+    });
     cx.simulate_input("echo in-t");
     wait_until(cx, &ws, "the typed line", |w, cx| screen_has(w, cx, pane, "echo in-t"));
     // None of these may reach the shell: Ctrl+D would end it, Ctrl+C drop the line.

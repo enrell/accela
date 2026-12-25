@@ -160,7 +160,11 @@ fn resolve_dir(dir: &str, base: Option<&str>) -> String {
 /// Open a new terminal window.
 pub fn open_window(start: Start, cx: &mut App) -> Option<WindowHandle<Workspace>> {
     let config = app::config(cx);
-    let mut bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1080.0), px(680.0)), cx));
+    // Never larger than the screen it opens on.
+    let screen = cx.primary_display().map(|d| d.bounds().size);
+    let want = size(px(1080.0), px(680.0));
+    let fit = screen.map_or(want, |s| size(want.width.min(s.width * 0.94), want.height.min(s.height * 0.9)));
+    let mut bounds = WindowBounds::Windowed(Bounds::centered(None, fit, cx));
     if let Start::Restore(WindowState { bounds: Some([x, y, w, h]), maximized, .. }) = &start {
         let b = Bounds::new(point(px(*x), px(*y)), size(px(*w), px(*h)));
         // The monitor it was on may be gone.
