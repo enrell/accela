@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accela"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "accela-pty",
  "accela-sys",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "accela-e2e"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "accela-pty",
  "accela-vt",
@@ -29,7 +29,7 @@ dependencies = [
 
 [[package]]
 name = "accela-pty"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "accela-sys"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "accela-pty",
  "libc",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "accela-vt"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "unicode-width",
 ]
