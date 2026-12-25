@@ -179,12 +179,7 @@ pub fn open_window(start: Start, cx: &mut App) -> Option<WindowHandle<Workspace>
                 traffic_light_position: None,
             }),
             window_decorations: Some(if system { WindowDecorations::Server } else { WindowDecorations::Client }),
-            window_background: match (config.opacity < 1.0, config.blur) {
-                (false, _) if cfg!(windows) || system => WindowBackgroundAppearance::Opaque,
-                (true, true) => WindowBackgroundAppearance::Blurred,
-                // Our own rounded corners and shadow need transparency around them.
-                _ => WindowBackgroundAppearance::Transparent,
-            },
+            window_background: background(&config, config.decorations),
             window_min_size: Some(size(px(360.0), px(240.0))),
             ..Default::default()
         },
@@ -196,6 +191,16 @@ pub fn open_window(start: Start, cx: &mut App) -> Option<WindowHandle<Workspace>
     opened.map_err(|e| eprintln!("accela: cannot open window: {e}")).ok()
 }
 
+/// How the window is composited.
+pub fn background(config: &Config, decorations: Decorations) -> WindowBackgroundAppearance {
+    match (config.opacity < 1.0, config.blur) {
+        (false, _) if cfg!(windows) || decorations == Decorations::System => WindowBackgroundAppearance::Opaque,
+        (true, true) => WindowBackgroundAppearance::Blurred,
+        // Our own rounded corners and shadow need transparency around them.
+        _ => WindowBackgroundAppearance::Transparent,
+    }
+}
+
 /// Match the system's light or dark mode (for `theme = light:…, dark:…`).
 pub fn follow_appearance(window: &mut Window, cx: &mut App) {
     let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
@@ -203,7 +208,8 @@ pub fn follow_appearance(window: &mut Window, cx: &mut App) {
 }
 
 /// Open a text file with whatever the system uses for text.
-pub fn open_in_editor(path: &Path) {
+/// Whether something was started to show it.
+pub fn open_in_editor(path: &Path) -> bool {
     use std::process::{Command, Stdio};
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("notepad.exe");
@@ -215,8 +221,14 @@ pub fn open_in_editor(path: &Path) {
         c
     };
     match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-        Err(e) => eprintln!("accela: cannot open {}: {e}", path.display()),
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+            true
+        }
+        Err(e) => {
+            eprintln!("accela: cannot open {}: {e}", path.display());
+            false
+        }
     }
 }
 
@@ -328,20 +340,50 @@ fn open_request(msg: ipc::Message, cx: &mut App) {
     let Ok(Cli::Run(mut o)) = parse_args(msg.args) else { return };
     o.launch.cwd = match &o.launch.cwd {
         Some(d) => Some(resolve_dir(d, msg.cwd.as_deref())),
-        None => msg.cwd,
+        None => msg.cwd.filter(|d| !meaningless(Path::new(d))).or_else(home),
     };
     o.launch.profile = o.profile.as_deref().and_then(|name| find_profile(name, cx));
     let mode = o.mode.unwrap_or(app::config(cx).launch);
-    let window = cx.active_window().or_else(|| cx.windows().first().copied());
-    let workspace = window.and_then(|w| w.downcast::<Workspace>()).filter(|_| mode != LaunchMode::Window);
-    let taken = workspace.is_some_and(|w| {
-        let launch = o.launch.clone();
-        w.update(cx, |ws, window, cx| ws.open_launch(launch, window, cx)).is_ok()
-    });
-    if !taken {
-        open_window(Start::Fresh(o.launch), cx);
-    }
+    // A window that runs one command is not a place for more tabs.
+    let usable = |w: &gpui::AnyWindowHandle, cx: &App| {
+        w.downcast::<Workspace>().filter(|w| w.read(cx).is_ok_and(|ws| !ws.is_transient()))
+    };
+    let existing = cx.active_window().and_then(|w| usable(&w, cx));
+    let existing = existing.or_else(|| cx.windows().iter().find_map(|w| usable(w, cx)));
+    let token = msg.env.iter().find(|(k, _)| k == "XDG_ACTIVATION_TOKEN").map(|(_, v)| v.clone());
+    let shown = match existing.filter(|_| mode != LaunchMode::Window) {
+        Some(w) => {
+            let launch = o.launch.clone();
+            w.update(cx, |ws, window, cx| ws.open_launch(launch, window, cx)).ok().map(|()| w)
+        }
+        // The first normal window since this accela started: the saved tabs belong in it.
+        None if existing.is_none() && o.launch.command.is_none() && restore_saved(cx) => {
+            let w = cx.windows().iter().rev().find_map(|w| usable(w, cx));
+            if let Some(w) = w {
+                let launch = o.launch.clone();
+                let _ = w.update(cx, |ws, window, cx| ws.open_launch(launch, window, cx));
+            }
+            w
+        }
+        None => None,
+    };
+    let shown = shown.or_else(|| open_window(Start::Fresh(o.launch), cx));
     cx.activate(true);
+    if let (Some(w), Some(token)) = (shown, token) {
+        let _ = w.update(cx, |_, window, _| window.activate_window_with_token(&token));
+    }
+}
+
+/// Bring back the windows of last time. False if there are none, or they aren't ours.
+fn restore_saved(cx: &mut App) -> bool {
+    let saved = app::memory(cx).session.windows.clone();
+    if !app::state(cx).persist || !app::config(cx).restore_session || saved.is_empty() {
+        return false;
+    }
+    for w in saved {
+        open_window(Start::Restore(w), cx);
+    }
+    true
 }
 
 fn find_profile(name: &str, cx: &App) -> Option<Profile> {
@@ -358,9 +400,7 @@ fn find_profile(name: &str, cx: &App) -> Option<Profile> {
 fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
     assets::load_fonts(cx);
     let mut state = app::AppState::new(config, warnings);
-    state.session = session::load();
-    // A window opened to run one command must not replace the saved session.
-    state.persist = o.launch.command.is_none();
+    cx.set_global(app::Memory::new(session::load()));
     if state.config.shell_integration
         && let Some(dir) = accela_sys::paths::state_dir()
     {
@@ -371,6 +411,9 @@ fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
     }
     state.profiles = Arc::new(accela_sys::profiles::discover());
     cx.set_global(state);
+    // Only one accela at a time keeps the session, or each would undo the other's.
+    let owner = listen(cx);
+    cx.global_mut::<app::AppState>().persist = owner;
     notify::init("accela", APP_ID, None);
 
     cx.on_window_closed(|cx| {
@@ -391,13 +434,9 @@ fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
         resolve_dir(&d, base.as_deref())
     });
     launch.profile = o.profile.as_deref().and_then(|name| find_profile(name, cx));
-    let saved = app::state(cx).session.windows.clone();
-    let restore = app::state(cx).persist && app::config(cx).restore_session && !saved.is_empty();
     let asked = launch != Launch::default();
-    if restore {
-        for w in saved {
-            open_window(Start::Restore(w), cx);
-        }
+    // (`accela -e command` is only that command.)
+    if launch.command.is_none() && restore_saved(cx) {
         // `accela ~/project` with a saved session: bring it back and add the new tab.
         if asked && let Some(w) = cx.windows().last().and_then(|w| w.downcast::<Workspace>()) {
             let _ = w.update(cx, |ws, window, cx| ws.open_launch(launch, window, cx));
@@ -407,39 +446,45 @@ fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
         open_window(Start::Fresh(launch), cx);
     }
     cx.activate(true);
-    listen(cx);
     watch_config(cx);
 }
 
 /// Where the first tab starts: the directory accela was run from, unless a launcher or
 /// the installer left us somewhere meaningless.
 fn start_dir() -> Option<String> {
-    let home = accela_sys::paths::home_dir()?;
-    let cwd = std::env::current_dir().ok();
-    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let useless = |d: &Path| {
-        d.parent().is_none() || Some(d) == exe.as_deref() || d.ends_with("System32") || d.ends_with("system32")
-    };
-    let dir = cwd.filter(|d| !useless(d)).unwrap_or(home);
-    Some(dir.to_string_lossy().into_owned())
+    let cwd = std::env::current_dir().ok().filter(|d| !meaningless(d));
+    cwd.map(|d| d.to_string_lossy().into_owned()).or_else(home)
 }
 
-/// Accept requests from later launches. The server blocks on its own thread.
-fn listen(cx: &mut App) {
-    if app::config(cx).launch == LaunchMode::Process {
-        return;
-    }
+fn home() -> Option<String> {
+    Some(accela_sys::paths::home_dir()?.to_string_lossy().into_owned())
+}
+
+fn meaningless(dir: &Path) -> bool {
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    dir.parent().is_none() || Some(dir) == exe.as_deref() || dir.ends_with("System32") || dir.ends_with("system32")
+}
+
+/// Accept requests from later launches. Returns whether this is the accela that keeps the
+/// session: there is no other one.
+fn listen(cx: &mut App) -> bool {
     let (tx, rx) = async_channel::unbounded();
+    let separate = app::config(cx).launch == LaunchMode::Process;
     let server = ipc::serve(move |msg| match tx.send_blocking(msg) {
+        _ if separate => ipc::Reply::Refused("set to open every launch by itself".into()),
         Ok(()) => ipc::Reply::Ok,
         Err(_) => ipc::Reply::Refused("shutting down".into()),
     });
     let server = match server {
         Ok(Some(s)) => s,
-        // Another accela got there first; this one just doesn't take requests.
-        Ok(None) => return,
-        Err(e) => return eprintln!("accela: single instance: {e}"),
+        // Another accela got there first.
+        Ok(None) => return false,
+        Err(e) => {
+            eprintln!("accela: single instance: {e}");
+            return true;
+        }
     };
+    // Runs once the windows are up: requests wait in the channel until then.
     cx.spawn(async move |cx| {
         let _server = server;
         while let Ok(msg) = rx.recv().await {
@@ -447,6 +492,7 @@ fn listen(cx: &mut App) {
         }
     })
     .detach();
+    true
 }
 
 /// Apply the config file whenever it's saved.

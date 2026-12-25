@@ -1,5 +1,6 @@
 //! The mouse: selecting text, reporting to programs, links, the wheel and the scrollbar.
 
+use super::info::is_local;
 use super::{TerminalEvent, TerminalView};
 use crate::app;
 use crate::config::RightClick;
@@ -9,9 +10,10 @@ use accela_vt::input::{InputModes, Key, KeyAction, KeyEvent, Mods, encode_key};
 use accela_vt::mouse::{MouseAction, MouseButton, MouseEvent, encode_mouse};
 use accela_vt::selection::{Point as SelPoint, Selection, SelectionKind, URL_SCHEMES, url_at};
 use gpui::{
-    Context, Modifiers, MouseButton as Button, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
+    App, Context, Modifiers, MouseButton as Button, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
     Pixels, Point, ScrollWheelEvent, Task, Window, px,
 };
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Width of the scrollbar's mouse hit zone at the right edge of a pane.
@@ -34,12 +36,16 @@ pub(super) struct Mouse {
     autoscroll: isize,
     autoscroll_task: Option<Task<()>>,
     position: Point<Pixels>,
+    /// The button a program was told is down. It must hear of the release wherever it is.
+    reported: Option<Button>,
+    /// Where the button went down, which is where a selection starts.
+    anchor: Option<SelPoint>,
 }
 
 impl Mouse {
     /// The pointer stays ours even outside the pane.
     pub fn captured(&self) -> bool {
-        self.selecting || self.scrollbar_drag.is_some()
+        self.selecting || self.scrollbar_drag.is_some() || self.reported.is_some()
     }
 }
 
@@ -101,10 +107,12 @@ impl TerminalView {
             && ev.modifiers.control
             && let Some(url) = self.link_at(row, col)
         {
-            cx.open_url(&url);
+            open_link(&url, cx);
             return;
         }
         if self.mouse_reporting(&ev.modifiers) {
+            self.mouse.reported = Some(ev.button);
+            cx.notify();
             return self.report_mouse(map_button(ev.button), MouseAction::Press, ev.position, &ev.modifiers);
         }
         match ev.button {
@@ -124,6 +132,7 @@ impl TerminalView {
                     }
                 }
                 self.mouse.selecting = true;
+                self.mouse.anchor = Some(at);
                 self.mouse.last_cell = Some((row, col));
                 cx.notify();
             }
@@ -168,7 +177,9 @@ impl TerminalView {
             MouseTracking::ButtonEvent => ev.pressed_button.is_some(),
             _ => false,
         };
-        if self.mouse_reporting(&ev.modifiers) && wants_motion && self.mouse.last_cell != Some((row, col)) {
+        // A drag that started as the program's stays the program's, Shift or not.
+        let theirs = self.mouse.reported.is_some() || self.mouse_reporting(&ev.modifiers);
+        if theirs && wants_motion && self.mouse.last_cell != Some((row, col)) {
             self.mouse.last_cell = Some((row, col));
             let b = ev.pressed_button.map_or(MouseButton::None, map_button);
             self.report_mouse(b, MouseAction::Motion, ev.position, &ev.modifiers);
@@ -184,8 +195,9 @@ impl TerminalView {
         match &mut self.selection {
             Some(s) => s.update(p),
             None => {
-                let start = self.mouse.last_cell.unwrap_or((row, col));
-                let mut s = Selection::new(SelectionKind::Simple, self.sel_point(start.0, start.1));
+                // By line, not by row: output may have scrolled since the press.
+                let start = self.mouse.anchor.unwrap_or(p);
+                let mut s = Selection::new(SelectionKind::Simple, start);
                 s.update(p);
                 self.selection = Some(s);
             }
@@ -242,8 +254,10 @@ impl TerminalView {
             }
             return cx.notify();
         }
-        if self.mouse_reporting(&ev.modifiers) {
+        if self.mouse.reported == Some(ev.button) || self.mouse_reporting(&ev.modifiers) {
+            self.mouse.reported = None;
             self.report_mouse(map_button(ev.button), MouseAction::Release, ev.position, &ev.modifiers);
+            cx.notify();
         }
     }
 
@@ -253,8 +267,9 @@ impl TerminalView {
         let modes = *self.term.modes();
         let reporting = self.mouse_reporting(&ev.modifiers);
         let ours = !reporting && !(modes.alt_screen && modes.alternate_scroll);
-        // A wheel notch scrolls three lines; a touchpad follows the fingers.
-        let gain = if ours && !ev.delta.precise() { 3.0 } else { 1.0 };
+        // A notch arrives as three lines: that's how far we scroll, but a program counts
+        // notches. A touchpad follows the fingers.
+        let gain = if reporting && !ev.delta.precise() { 1.0 / 3.0 } else { 1.0 };
         let dy = dy * gain + self.mouse.wheel_remainder;
         let lines = dy.trunc() as isize;
         self.mouse.wheel_remainder = dy.fract();
@@ -346,6 +361,16 @@ impl TerminalView {
         safe_url(&url).then_some(url)
     }
 
+    #[cfg(test)]
+    pub fn reported_button(&self) -> Option<Button> {
+        self.mouse.reported
+    }
+
+    #[cfg(test)]
+    pub fn wants_mouse(&self) -> bool {
+        self.term.modes().mouse != MouseTracking::None
+    }
+
     fn update_hover(&mut self, row: usize, col: usize, ctrl: bool, cx: &mut Context<Self>) {
         let (link, url) = if ctrl {
             let ext = self.term.visible_row(row).cells.get(col).map(|c| c.attrs.ext).unwrap_or(0);
@@ -367,7 +392,73 @@ pub(super) fn safe_url(url: &str) -> bool {
     URL_SCHEMES.iter().any(|s| url.starts_with(s))
 }
 
+/// What following a link does. Links are program output, so none may ever run anything.
+#[derive(Debug, PartialEq)]
+pub enum Target {
+    /// Hand to the system: a web or mail address.
+    Url,
+    /// A file or folder on this machine, to be shown, never started.
+    Local(PathBuf),
+    /// A file on another machine: not touched at all.
+    Elsewhere,
+}
+
+pub fn target(url: &str) -> Target {
+    let Some(rest) = url.strip_prefix("file://") else { return Target::Url };
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        let hex = path.get(i + 1..i + 3).filter(|_| path.as_bytes()[i] == b'%');
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(b) => (bytes.push(b), i += 3),
+            None => (bytes.push(path.as_bytes()[i]), i += 1),
+        };
+    }
+    let mut path = String::from_utf8_lossy(&bytes).into_owned();
+    if cfg!(windows) {
+        // "/C:/x" is C:\x.
+        if path.as_bytes().get(2) == Some(&b':') {
+            path.remove(0);
+        }
+        path = path.replace('/', "\\");
+    }
+    let share = path.starts_with(r"\\") || path.starts_with("//");
+    if !is_local(host) || share || path.is_empty() {
+        return Target::Elsewhere;
+    }
+    Target::Local(path.into())
+}
+
+/// Follow a link. Says what was done, for a notice.
+pub fn open_link(url: &str, cx: &mut App) {
+    match target(url) {
+        Target::Url => cx.open_url(url),
+        // A folder opens; anything else is pointed at in its folder.
+        Target::Local(path) if path.is_dir() => cx.open_with_system(&path),
+        Target::Local(path) => cx.reveal_path(&path),
+        Target::Elsewhere => eprintln!("accela: not opening a file on another machine: {url}"),
+    }
+}
+
 /// Room the scrollbar needs, for things that must not sit under it.
 pub(super) fn scrollbar_room() -> Pixels {
     px(SCROLLBAR_HIT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_never_run_anything() {
+        assert_eq!(target("https://example.com/a%20b"), Target::Url);
+        let local = |p: &str| Target::Local(if cfg!(windows) { p.replace('/', "\\") } else { p.to_string() }.into());
+        let file = if cfg!(windows) { "file:///C:/x/pwn.bat" } else { "file:///x/pwn.sh" };
+        assert_eq!(target(file), local(if cfg!(windows) { "C:/x/pwn.bat" } else { "/x/pwn.sh" }));
+        assert_eq!(target("file://localhost/tmp/a%20b"), local("/tmp/a b"));
+        for remote in ["file://evil.example/share/x.exe", "file:////evil.example/share/x.exe", "file://host"] {
+            assert_eq!(target(remote), Target::Elsewhere, "{remote}");
+        }
+    }
 }

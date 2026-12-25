@@ -75,6 +75,29 @@ pub fn keys_for(action: Action, skin: &Skin, cx: &App) -> Option<Div> {
     app::state(cx).config.bindings.chord(action).map(|c| keys(c, skin))
 }
 
+/// `text` as it will act, for a question about it: every way of ending a line is a line, what
+/// a paste drops is dropped, and characters that hide or reorder others are spelled out.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Tooltip with an optional shortcut: `.tooltip(ui::tip("New tab", Some(Action::NewTab)))`.
 pub fn tip(text: impl Into<SharedString>, action: Option<Action>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let text = text.into();

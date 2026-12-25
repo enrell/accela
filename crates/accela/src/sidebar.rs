@@ -139,33 +139,49 @@ impl Workspace {
                     cx.notify();
                 }),
             );
+        let (rows, active) = self.render_list(rail, skin, window, cx);
+        // Bring the active tab into view when it changes, and only then: scrolling is free.
+        let now = self.tabs.active_id().zip(active);
+        if let Some((_, row)) = now
+            && self.sidebar.revealed.replace(now) != now
+        {
+            self.sidebar.scroll.scroll_to_item(row);
+        }
         let list = div()
             .id("tabs")
-            .flex_1()
+            .flex_shrink()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar.scroll)
             .flex()
             .flex_col()
             .gap(px(2.0))
             .px(px(8.0))
-            .pb(px(12.0))
-            .children(self.render_list(rail, skin, window, cx))
+            .children(rows);
+        let drop_bg = Hsla { a: 0.12, ..skin.accent };
+        // Under the list, so that it is in sight however many tabs there are.
+        let below = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h(px(58.0))
+            .px(px(8.0))
+            .pb(px(4.0))
             .child(self.render_new_tab(rail, skin, cx))
             // The empty space below: double click for a new tab, drop to leave a group.
             .child(
                 div()
                     .id("rest")
                     .flex_1()
-                    .min_h(px(24.0))
+                    .min_h(px(20.0))
+                    .rounded(px(8.0))
+                    .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
                     .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                         if ev.click_count() == 2 {
                             this.run(Action::NewTab, window, cx);
                         }
                     }))
-                    .on_drop(cx.listener(|this, t: &DraggedTab, _, cx| {
-                        let last = this.tabs.groups().last().map(|g| g.id);
-                        this.move_tab(t.id, Place::EndOf(last), cx);
-                    }))
+                    .on_drop(cx.listener(|this, t: &DraggedTab, _, cx| this.move_tab(t.id, Place::EndOf(None), cx)))
                     .on_drop(cx.listener(|this, g: &DraggedGroup, _, cx| {
                         this.tabs.move_group(g.id, None);
                         cx.notify();
@@ -185,6 +201,7 @@ impl Workspace {
                         .flex_col()
                         .child(self.render_header(rail, skin, cx))
                         .child(list)
+                        .child(below)
                         .child(self.render_footer(rail, skin, cx)),
                 ),
             )
@@ -204,7 +221,8 @@ impl Workspace {
             return bar.justify_center().child(toggle);
         }
         let find = still(ui::icon_button("find-tab", "search", skin))
-            .tooltip(ui::tip("Search tabs and folders", Some(Action::SwitchTab)))
+            // Not over the palette it just opened.
+            .when(self.overlay.is_none(), |b| b.tooltip(ui::tip("Search tabs and folders", Some(Action::SwitchTab))))
             .on_click(cx.listener(|this, _, window, cx| this.run(Action::SwitchTab, window, cx)));
         bar.pl(px(16.0))
             .pr(px(8.0))
@@ -269,12 +287,20 @@ impl Workspace {
         )
     }
 
-    fn render_list(&self, rail: bool, skin: &Skin, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The rows, and which of them is the active tab's.
+    fn render_list(
+        &self,
+        rail: bool,
+        skin: &Skin,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Option<usize>) {
         let tabs = self.tabs.list();
         let active = self.tabs.active_id();
         // While Alt is held, show which number jumps to each tab.
         let m = window.modifiers();
-        let numbers = m.alt && !m.control && !m.shift && !m.platform;
+        let numbers = m.alt && !m.control && !m.shift && !m.platform && window.is_window_active();
+        let mut row = None;
         let mut out = Vec::with_capacity(tabs.len() + self.tabs.groups().len());
         let mut group: Option<GroupId> = None;
         for (i, tab) in tabs.iter().enumerate() {
@@ -296,9 +322,12 @@ impl Workspace {
                 0..=7 => Some(i + 1),
                 _ => None,
             };
+            if active == Some(tab.id) {
+                row = Some(out.len());
+            }
             out.push(self.render_tab(i, tab, active == Some(tab.id), number, rail, skin, window, cx));
         }
-        out
+        (out, row)
     }
 
     fn render_group(&self, g: &Group, count: usize, rail: bool, skin: &Skin, cx: &mut Context<Self>) -> AnyElement {
@@ -351,7 +380,8 @@ impl Workspace {
             None => div().truncate().child(g.name.clone()).into_any_element(),
         };
         let dragged = DraggedGroup { id, name: g.name.clone().into() };
-        base.h(px(26.0))
+        base.when(renaming.is_none(), |d| d.tooltip(ui::tip(g.name.clone(), None)))
+            .h(px(26.0))
             .mt(px(10.0))
             .px(px(8.0))
             .gap(px(6.0))
@@ -369,7 +399,7 @@ impl Workspace {
                     .child(ui::icon("plus", 13.0, skin.muted))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.open_tab(crate::Launch::default(), Some(Some(id)), window, cx);
+                        this.open_in_group(id, window, cx);
                     })),
             )
             .on_click(toggle)
@@ -442,19 +472,18 @@ impl Workspace {
             .when_some(label.filter(|_| !rail), |d, c| {
                 d.child(div().absolute().left_0().top(px(9.0)).bottom(px(9.0)).w(px(3.0)).rounded_full().bg(c))
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if this.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Tab(id)) {
-                        return;
-                    }
-                    if ev.click_count == 2 {
-                        this.start_rename(RenameTarget::Tab(id), window, cx);
-                    } else {
-                        this.activate(id, window, cx);
-                    }
-                }),
-            )
+            .debug_selector(move || format!("tab-{index}"))
+            // On release, not on press: dragging a tab onto a pane needs that pane to stay.
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if this.rename.as_ref().is_some_and(|r| r.target == RenameTarget::Tab(id)) {
+                    return;
+                }
+                if ev.click_count() == 2 {
+                    this.start_rename(RenameTarget::Tab(id), window, cx);
+                } else {
+                    this.activate(id, window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| this.ask_close_tab(id, window, cx)),
@@ -479,15 +508,25 @@ impl Workspace {
             }));
 
         if rail {
-            let tip = match info.subtitle() {
-                s if s.is_empty() => title,
+            let tip = match info.subtitle(&title) {
+                s if s.is_empty() => title.clone(),
                 s => format!("{title}  ·  {s}").into(),
             };
+            // Idle shells all have the same icon: two letters of the title tell them apart.
+            let letters = (!running && info.host.is_none()).then(|| initials(&title)).flatten();
             return base
                 .h(px(38.0))
                 .justify_center()
                 .tooltip(ui::tip(tip, None))
-                .child(ui::icon(info.icon, 17.0, tint))
+                .child(match letters {
+                    Some(l) => div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tint)
+                        .child(l)
+                        .into_any_element(),
+                    None => ui::icon(info.icon, 17.0, tint).into_any_element(),
+                })
                 .children(status.map(|s| div().absolute().top(px(5.0)).right(px(5.0)).child(s)))
                 .children(number.map(|n| number_badge(n, skin).absolute().bottom(px(3.0)).right(px(3.0))))
                 .children(progress)
@@ -495,11 +534,27 @@ impl Workspace {
         }
 
         let renaming = self.rename.as_ref().filter(|r| r.target == RenameTarget::Tab(id));
+        let editing = renaming.is_some();
+        let subtitle = info.subtitle(&title);
+        // Names are cut to fit: the whole of them on hover.
+        let mut full = title.to_string();
+        for line in [info.path(), info.branch.clone().unwrap_or_default()] {
+            if !line.is_empty() && line != full {
+                full = format!("{full}\n{line}");
+            }
+        }
         let name: AnyElement = match renaming {
-            Some(r) => r.field.clone().into_any_element(),
+            Some(r) => div()
+                .px(px(4.0))
+                .rounded(px(5.0))
+                .bg(skin.panel)
+                .border_1()
+                .border_color(skin.accent)
+                .debug_selector(|| "rename-field".into())
+                .child(r.field.clone())
+                .into_any_element(),
             None => div().truncate().child(title).into_any_element(),
         };
-        let subtitle = info.subtitle();
         let details = config.sidebar_details && (!subtitle.is_empty() || info.branch.is_some());
         let close = div()
             .id("close")
@@ -514,7 +569,8 @@ impl Workspace {
             .child(ui::icon("x", 13.0, skin.muted))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| this.ask_close_tab(id, window, cx)));
-        base.px(px(10.0))
+        base.when(!editing, |d| d.tooltip(ui::tip(full, None)))
+            .px(px(10.0))
             .py(px(if details { 7.0 } else { 8.0 }))
             .gap(px(10.0))
             .child(ui::icon(info.icon, 16.0, tint))
@@ -531,8 +587,9 @@ impl Workspace {
                             .gap(px(6.0))
                             .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                             .when(!active, |d| d.text_color(skin.muted))
-                            .child(div().min_w_0().flex_shrink().child(name))
-                            .when(panes > 1, |d| d.child(pane_count(panes, skin))),
+                            // The field has no width of its own: it takes the row.
+                            .child(div().min_w_0().flex_shrink().when(editing, |d| d.flex_1()).child(name))
+                            .when(panes > 1 && !editing, |d| d.child(pane_count(panes, skin))),
                     )
                     .when(details, |d| {
                         d.child(
@@ -576,6 +633,15 @@ impl Workspace {
             .children(progress)
             .into_any_element()
     }
+}
+
+/// The first two letters or digits of a title; `~` for home.
+fn initials(title: &str) -> Option<String> {
+    if title.starts_with('~') {
+        return Some("~".into());
+    }
+    let two: String = title.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
+    (!two.is_empty()).then_some(two)
 }
 
 fn number_badge(n: usize, skin: &Skin) -> Div {

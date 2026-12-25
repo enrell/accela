@@ -25,10 +25,25 @@ pub enum Input {
 fn quote_path(path: &Path, shell: ShellKind) -> String {
     let p = path.to_string_lossy();
     match shell {
-        ShellKind::PowerShell | ShellKind::Nushell if p.contains([' ', '\'', '(', ')', '&', ';', '$', '`']) => {
-            format!("'{}'", p.replace('\'', "''"))
+        // PowerShell takes much for syntax, and typographic quotes for quotes.
+        ShellKind::PowerShell | ShellKind::Nushell
+            if p.chars().all(|c| c.is_alphanumeric() || "\\/:._-".contains(c)) =>
+        {
+            p.into_owned()
         }
-        ShellKind::PowerShell | ShellKind::Nushell => p.into_owned(),
+        ShellKind::PowerShell => {
+            let mut quoted = String::from("'");
+            for c in p.chars() {
+                if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                    quoted.push(c);
+                }
+                quoted.push(c);
+            }
+            quoted + "'"
+        }
+        // Nushell has no escapes within single quotes.
+        ShellKind::Nushell if p.contains('\'') => format!("\"{}\"", p.replace('\\', r"\\").replace('"', "\\\"")),
+        ShellKind::Nushell => format!("'{p}'"),
         ShellKind::Cmd if p.contains([' ', '&', '(', ')', '^', ';', ',']) => format!("\"{p}\""),
         ShellKind::Cmd => p.into_owned(),
         _ => {
@@ -60,6 +75,14 @@ impl TerminalView {
             || self.shortcut(ks.key.as_str(), &ks.modifiers, window, cx);
         if used {
             return cx.stop_propagation();
+        }
+        if self.search.is_some() {
+            // The search bar has the keyboard: nothing falls through to the program. Text goes
+            // on to the input method, which types it into the query.
+            if ks.key_char.is_none() || ks.modifiers.control != ks.modifiers.alt {
+                cx.stop_propagation();
+            }
+            return;
         }
         let Some(key) = keymap::key(ks) else { return };
         let action = if ev.is_held { KeyAction::Repeat } else { KeyAction::Press };

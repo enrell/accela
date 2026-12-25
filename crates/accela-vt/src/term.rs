@@ -622,6 +622,25 @@ impl Term {
     pub fn cwd_host(&self) -> Option<&str> {
         self.s.cwd_host.as_deref()
     }
+    /// Blank the line the shell is editing, ahead of a change of width: the shell draws it
+    /// again, and a rewrapped copy of the old one would stay behind. The cursor stays, so
+    /// that the shell's own idea of where that line starts remains right.
+    pub fn erase_edited_line(&mut self) {
+        if self.s.modes.alt_screen || !self.at_prompt() {
+            return;
+        }
+        let s = &mut self.s;
+        let mut first = s.cursor.row;
+        while first > 0 && s.screen[first - 1].wrapped {
+            first -= 1;
+        }
+        for row in s.screen.iter_mut().skip(first) {
+            let cols = row.cells.len();
+            row.cells.clear();
+            row.resize(cols);
+            row.wrapped = false;
+        }
+    }
     /// Correct the directory, when the embedder knows better than what was reported: a program
     /// (or a machine on the other side of an ssh that has ended) had the last word.
     pub fn correct_cwd(&mut self, path: Option<&str>) {

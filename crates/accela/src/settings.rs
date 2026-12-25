@@ -81,6 +81,18 @@ impl Focusable for SettingsView {
 }
 
 impl SettingsView {
+    #[cfg(test)]
+    pub fn drop_down(&mut self, s: &Setting, cx: &mut Context<Self>) {
+        self.page = Page::Section(s.section);
+        self.open = Some(s.key);
+        cx.notify();
+    }
+
+    /// Waiting for the keys of a new shortcut.
+    pub fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
     pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);

@@ -260,6 +260,15 @@ fn is_named_key(k: &str) -> bool {
     ) || (k.len() >= 2 && k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)))
 }
 
+/// The key that makes `symbol` with Shift, on a US keyboard.
+fn unshifted(symbol: &str) -> Option<&'static str> {
+    const SHIFTED: &str = "~_+{}|:\"<>?";
+    const BASE: [&str; 11] = ["`", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/"];
+    let mut chars = symbol.chars();
+    let (c, None) = (chars.next()?, chars.next()) else { return None };
+    SHIFTED.find(c).map(|i| BASE[i])
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bindings {
     map: HashMap<Chord, Action>,
@@ -284,7 +293,13 @@ impl Bindings {
     }
 
     pub fn get(&self, key: &str, m: &gpui::Modifiers) -> Option<Action> {
-        self.map.get(&Chord::from_keystroke(key, m)).copied()
+        let chord = Chord::from_keystroke(key, m);
+        if let Some(action) = self.map.get(&chord) {
+            return Some(*action);
+        }
+        // Some systems report the symbol that Shift makes (`?`), and no Shift.
+        let base = unshifted(key).filter(|_| !chord.shift && (chord.ctrl || chord.alt))?;
+        self.map.get(&Chord { key: base.into(), shift: true, ..chord }).copied()
     }
 
     pub fn action(&self, chord: &Chord) -> Option<Action> {
@@ -342,6 +357,17 @@ mod tests {
 
     fn mods(ctrl: bool, shift: bool, alt: bool) -> gpui::Modifiers {
         gpui::Modifiers { control: ctrl, shift, alt, ..Default::default() }
+    }
+
+    #[test]
+    fn symbols_made_with_shift_find_their_shortcut() {
+        let mut b = Bindings::defaults(false);
+        b.apply("ctrl+shift+; hints").unwrap();
+        let ctrl = mods(true, false, false);
+        assert_eq!(b.get(":", &ctrl), Some(Action::Hints));
+        assert_eq!(b.get("?", &ctrl), Some(Action::Shortcuts));
+        assert_eq!(b.get("<", &ctrl), Some(Action::EditConfig));
+        assert_eq!(b.get(":", &mods(false, false, false)), None, "typing is typing");
     }
 
     #[test]

@@ -22,22 +22,46 @@ pub struct AppState {
     /// Problems found in the config file, shown once per load.
     pub warnings: Vec<String>,
     pub profiles: Arc<Vec<Profile>>,
-    pub session: Session,
     /// Where the shell integration scripts are, once written.
     pub integration: Option<PathBuf>,
     /// The system is in dark mode.
     dark: bool,
     /// Theme being tried out in the palette, not saved yet.
     preview: Option<&'static NamedTheme>,
-    save_pending: bool,
-    /// Off in tests and for windows opened to run one command.
+    /// Off in tests, and when another accela owns the session.
     pub persist: bool,
+}
+
+impl Global for AppState {}
+
+/// Bookkeeping that nothing on screen depends on. Apart from [`AppState`], whose observers
+/// re-read the config and redraw whenever it is touched.
+#[derive(Default)]
+pub struct Memory {
+    pub session: Session,
+    /// What was written last.
+    saved: Option<Session>,
+    save_pending: bool,
     /// The primary selection, on systems that don't have one.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     selection: Option<String>,
 }
 
-impl Global for AppState {}
+impl Global for Memory {}
+
+impl Memory {
+    pub fn new(session: Session) -> Self {
+        Self { session, ..Default::default() }
+    }
+}
+
+pub fn memory(cx: &mut App) -> &mut Memory {
+    cx.default_global::<Memory>()
+}
+
+pub fn recent(cx: &App) -> &[session::Recent] {
+    cx.try_global::<Memory>().map_or(&[], |m| &m.session.recent)
+}
 
 impl AppState {
     pub fn new(config: Config, warnings: Vec<String>) -> Self {
@@ -48,13 +72,10 @@ impl AppState {
             config: Arc::new(config),
             warnings,
             profiles: Arc::default(),
-            session: Session::default(),
             integration: None,
             dark: true,
             preview: None,
-            save_pending: false,
             persist: false,
-            selection: None,
         }
     }
 
@@ -154,6 +175,14 @@ pub fn set_config(cx: &mut App, config: Config, warnings: Vec<String>) {
         s.config = Arc::new(config);
         s.warnings = warnings;
         s.refresh_scheme();
+        // Turned on while running: new shells get it.
+        if s.persist
+            && s.config.shell_integration
+            && s.integration.is_none()
+            && let Some(dir) = accela_sys::paths::state_dir()
+        {
+            s.integration = accela_sys::integration::prepare(&dir).ok();
+        }
     });
 }
 
@@ -211,16 +240,19 @@ pub fn preview_theme(cx: &mut App, theme: Option<&'static NamedTheme>) {
 
 /// Save the session soon. `collect` runs right before writing, once per batch of changes.
 pub fn save_session_soon(cx: &mut App) {
-    if !state(cx).persist || state(cx).save_pending {
+    if !state(cx).persist || std::mem::replace(&mut memory(cx).save_pending, true) {
         return;
     }
-    // Not through `update`: nothing visible changes, so nobody needs to be told.
-    cx.global_mut::<AppState>().save_pending = true;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DELAY).await;
         let snapshot = cx.update(|cx| {
-            cx.global_mut::<AppState>().save_pending = false;
-            collect_session(cx)
+            memory(cx).save_pending = false;
+            let s = collect_session(cx)?;
+            // A program animating its title must not keep the disk busy.
+            (memory(cx).saved.as_ref() != Some(&s)).then(|| {
+                memory(cx).saved = Some(s.clone());
+                s
+            })
         });
         if let Ok(Some(s)) = snapshot {
             cx.background_executor().spawn(async move { session::save(&s) }).await;
@@ -244,7 +276,14 @@ pub fn save_session_now_with(window: Option<session::WindowState>, cx: &mut App)
         && cx.windows().len() == 1
         && let Some(w) = window
     {
-        session::save(&Session { windows: vec![w], recent: state(cx).session.recent.clone() });
+        session::save(&Session { windows: vec![w], recent: recent(cx).to_vec() });
+    }
+}
+
+/// The last tab of the last window was closed on purpose: nothing should come back.
+pub fn forget_session_tabs(cx: &mut App) {
+    if state(cx).persist && cx.windows().len() == 1 {
+        session::save(&Session { windows: Vec::new(), recent: recent(cx).to_vec() });
     }
 }
 
@@ -258,8 +297,8 @@ fn collect_session(cx: &mut App) -> Option<Session> {
     if windows.is_empty() {
         return None;
     }
-    let session = Session { windows, recent: state(cx).session.recent.clone() };
-    cx.global_mut::<AppState>().session = session.clone();
+    let session = Session { windows, recent: recent(cx).to_vec() };
+    memory(cx).session = session.clone();
     Some(session)
 }
 
@@ -270,7 +309,7 @@ pub fn visit_dir(cx: &mut App, path: Option<String>) {
     cx.spawn(async move |cx| {
         if let Some(path) = exists.await {
             let _ = cx.update(|cx| {
-                cx.global_mut::<AppState>().session.visit(&path);
+                memory(cx).session.visit(&path);
                 save_session_soon(cx);
             });
         }
@@ -293,12 +332,12 @@ pub fn read_primary(cx: &App) -> Option<String> {
 /// Windows has no primary selection: keep our own so the middle button works the same.
 #[cfg(not(target_os = "linux"))]
 pub fn write_primary(cx: &mut App, text: String) {
-    cx.global_mut::<AppState>().selection = Some(text);
+    memory(cx).selection = Some(text);
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_primary(cx: &App) -> Option<String> {
-    state(cx).selection.clone()
+    cx.try_global::<Memory>()?.selection.clone()
 }
 
 pub fn write_clipboard(cx: &mut App, text: String) {

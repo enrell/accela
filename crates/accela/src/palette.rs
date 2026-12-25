@@ -252,6 +252,7 @@ impl Render for Palette {
             .child(
                 div()
                     .h(px(48.0))
+                    .flex_none()
                     .px(px(16.0))
                     .flex()
                     .items_center()
@@ -261,7 +262,7 @@ impl Render for Palette {
                     .child(ui::icon("search", 16.0, skin.muted))
                     .child(div().flex_1().text_size(px(15.0)).child(self.field.clone())),
             )
-            .child(div().py(px(6.0)).map(|d| {
+            .child(div().py(px(6.0)).min_h_0().overflow_hidden().map(|d| {
                 match n {
                     0 => d.child(
                         div()

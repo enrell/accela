@@ -54,12 +54,12 @@ impl PaneInfo {
         if last.is_empty() { path } else { last.to_string() }
     }
 
-    /// The second line in the sidebar: what the title doesn't already say.
-    pub fn subtitle(&self) -> String {
+    /// The second line in the sidebar: what the title above it (`shown`) doesn't already say.
+    pub fn subtitle(&self, shown: &str) -> String {
         let path = self.path();
         let parent = path.trim_end_matches(['/', '\\']).rfind(['/', '\\']).map(|i| &path[..i.max(1)]);
-        let shown = if self.title == self.place() { parent.unwrap_or("") } else { &path };
-        let path = paths::shorten_path(shown, 34);
+        let rest = if shown == self.place() { parent.unwrap_or("") } else { &path };
+        let path = paths::shorten_path(rest, 34);
         match &self.host {
             Some(h) => format!("{h}  {path}").trim_end().to_string(),
             None => path,
@@ -122,7 +122,7 @@ fn hostname() -> String {
     .clone()
 }
 
-fn is_local(host: &str) -> bool {
+pub(super) fn is_local(host: &str) -> bool {
     let short = |h: &str| h.split('.').next().unwrap_or("").to_lowercase();
     host.is_empty() || host == "localhost" || short(host) == short(&hostname())
 }
@@ -369,11 +369,12 @@ mod tests {
         assert_eq!(at("/").place(), "/");
         let remote = PaneInfo { host: Some("db1".into()), ..at("/var/lib") };
         assert_eq!(remote.local_cwd(), None, "a remote path means nothing here");
-        assert_eq!(remote.subtitle(), "db1  /var/lib");
+        assert_eq!(remote.subtitle(&remote.title), "db1  /var/lib");
         let idle = PaneInfo { title: "site".into(), ..at("/srv/www/site") };
-        assert_eq!(idle.subtitle(), "/srv/www", "the title already says the rest");
+        assert_eq!(idle.subtitle(&idle.title), "/srv/www", "the title already says the rest");
+        assert_eq!(idle.subtitle("server logs"), "/srv/www/site", "a name of its own says nothing about where");
         let root = PaneInfo { title: "/".into(), ..at("/") };
-        assert_eq!(root.subtitle(), "");
+        assert_eq!(root.subtitle(&root.title), "");
         assert!(is_local("localhost") && is_local("") && is_local(&hostname()));
         assert!(!is_local("some-other-machine.example"));
     }

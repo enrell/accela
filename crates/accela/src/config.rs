@@ -368,7 +368,7 @@ pub static SETTINGS: &[Setting] = &[
         Appearance,
         "theme",
         "Theme",
-        "A name, or one per system appearance: light:github-light, dark:tokyo-night",
+        "Pick one with a live preview. The config file can also follow the system: light:github-light, dark:tokyo-night",
         Kind::Theme,
         |c| c.theme.write(),
         |c, v| {
@@ -382,7 +382,13 @@ pub static SETTINGS: &[Setting] = &[
     number!(Appearance, pane_gap, "Pane gap", "Space around and between panes", 0.0..32.0, 1.0),
     number!(Appearance, pane_radius, "Corner radius", "Rounding of the panes", 0.0..24.0, 1.0),
     number!(Appearance, dim_inactive, "Dim inactive panes", "0 leaves them alone", 0.0..0.8, 0.05),
-    pick!(Appearance, decorations, Decorations, "Title bar", "auto: drawn by accela; system: by the window manager"),
+    pick!(
+        Appearance,
+        decorations,
+        Decorations,
+        "Title bar",
+        "auto: drawn by accela; system: by the window manager. For new windows"
+    ),
     def!(
         Text,
         "font_family",
@@ -444,7 +450,13 @@ pub static SETTINGS: &[Setting] = &[
     boolean!(Terminal, command_marks, "Command marks", "Mark each prompt with its result and duration"),
     boolean!(Terminal, sticky_command, "Sticky command", "Keep the command visible while scrolling its output"),
     boolean!(Behavior, restore_session, "Restore session", "Reopen the tabs and splits of last time"),
-    pick!(Behavior, launch, LaunchMode, "Opening accela again", "Add a tab, a window, or start another process"),
+    pick!(
+        Behavior,
+        launch,
+        LaunchMode,
+        "Opening accela again",
+        "Add a tab, a window, or start another process. After a restart"
+    ),
     boolean!(Behavior, confirm_close, "Confirm closing", "Ask before closing a pane with a running program"),
     boolean!(
         Behavior,

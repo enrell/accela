@@ -6,25 +6,26 @@
 
 use crate::app;
 use crate::bindings::{ACTIONS, Action, Level};
-use crate::config::{SidebarMode, ThemeSpec};
+use crate::config::{Config, Decorations, SidebarMode, ThemeSpec};
 use crate::menu::Menu;
 use crate::palette::{Choice, Item, Palette, PaletteEvent};
 use crate::panes::{Axis, Dir, Node};
 use crate::session::{GroupState, Layout, PaneState, TabState, WindowState};
 use crate::settings::{Page, SettingsEvent, SettingsView};
-use crate::tabs::{Group, GroupId, Place, TabId, Tabs};
+use crate::tabs::{Group, GroupId, Place, Tab, TabId, Tabs};
 use crate::terminal::{self, PaneInfo, Status, TerminalEvent, TerminalView};
 use crate::text_field::TextField;
 use crate::themes;
 use crate::{Launch, ui};
 use accela_sys::profiles::Profile;
 use gpui::{
-    App, Bounds, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, Pixels, SharedString, Subscription,
-    Window, WindowBounds, prelude::*,
+    App, Bounds, Context, Entity, EntityId, FocusHandle, Focusable, KeyDownEvent, Pixels, ScrollHandle, SharedString,
+    Subscription, Window, WindowBounds, prelude::*,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RESIZE_STEP: f32 = 0.05;
@@ -93,6 +94,9 @@ pub struct Sidebar {
     pub drag: bool,
     /// Width it is sliding from, and since when.
     slide: Option<(f32, Instant)>,
+    pub(crate) scroll: ScrollHandle,
+    /// The active tab and its row when it was last scrolled into view.
+    pub(crate) revealed: Cell<Option<(TabId, usize)>>,
 }
 
 impl Sidebar {
@@ -125,6 +129,11 @@ pub struct Workspace {
     pub(crate) drop_hint: Option<(EntityId, Dir)>,
     /// The title bar was pressed: moving the pointer now moves the window.
     pub(crate) title_pressed: bool,
+    /// Asked for when the window was opened; changing it takes a new window.
+    pub(crate) decorations: Decorations,
+    /// The config last applied, and the mistakes last shown.
+    seen: Arc<Config>,
+    warned: Vec<String>,
     /// Opened to run one command: not part of the session.
     transient: bool,
     closing: bool,
@@ -158,7 +167,14 @@ impl Workspace {
             panes: HashMap::new(),
             badges: HashMap::new(),
             closed: Vec::new(),
-            sidebar: Sidebar { mode: config.sidebar, width: config.sidebar_width, drag: false, slide: None },
+            sidebar: Sidebar {
+                mode: config.sidebar,
+                width: config.sidebar_width,
+                drag: false,
+                slide: None,
+                scroll: ScrollHandle::new(),
+                revealed: Cell::default(),
+            },
             overlay: None,
             menu: None,
             rename: None,
@@ -169,6 +185,9 @@ impl Workspace {
             divider_drag: None,
             drop_hint: None,
             title_pressed: false,
+            decorations: config.decorations,
+            seen: config.clone(),
+            warned: Vec::new(),
             transient: matches!(&start, Start::Fresh(l) if l.command.is_some()),
             closing: false,
             _subscriptions: subscriptions,
@@ -191,11 +210,17 @@ impl Workspace {
         ws
     }
 
-    fn on_app_state(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_app_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = app::config(cx);
-        if !self.sidebar.drag {
+        // Only what changed in the file: a sidebar opened to type a name must stay open when
+        // the theme follows the system.
+        let old = std::mem::replace(&mut self.seen, config.clone());
+        if !self.sidebar.drag && (old.sidebar != config.sidebar || old.sidebar_width != config.sidebar_width) {
             self.set_sidebar(config.sidebar, cx);
             self.sidebar.width = config.sidebar_width;
+        }
+        if old.opacity != config.opacity || old.blur != config.blur {
+            window.set_background_appearance(crate::background(&config, self.decorations));
         }
         self.show_warnings(cx);
         cx.notify();
@@ -205,6 +230,10 @@ impl Workspace {
     /// stderr nobody reads.
     fn show_warnings(&mut self, cx: &mut Context<Self>) {
         let warnings = app::state(cx).warnings.clone();
+        if warnings == self.warned {
+            return;
+        }
+        self.warned = warnings.clone();
         for w in warnings.iter().take(3) {
             self.toast("circle-alert", format!("Config {w}"), cx);
         }
@@ -335,6 +364,18 @@ impl Workspace {
         }
     }
 
+    /// A new tab in a group, where its tabs are: in the active one's directory if that is one
+    /// of them, else the last one's.
+    pub fn open_in_group(&mut self, group: GroupId, window: &mut Window, cx: &mut Context<Self>) {
+        let ours = |t: &&Tab<EntityId>| t.group == Some(group);
+        let tab = self.tabs.active().filter(ours).or_else(|| self.tabs.list().iter().rfind(ours));
+        let launch = match tab.and_then(|t| self.view(t.focused)) {
+            Some(v) => v.read(cx).launch_again(),
+            None => Launch::default(),
+        };
+        self.open_tab(launch, Some(Some(group)), window, cx);
+    }
+
     pub fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.current(window, cx) else { return };
         let launch = self.launch_here(window, cx);
@@ -412,6 +453,9 @@ impl Workspace {
         }
         self.badges.remove(&id);
         if self.tabs.is_empty() {
+            if !self.transient {
+                app::forget_session_tabs(cx);
+            }
             self.close_window(window, cx);
             return;
         }
@@ -725,11 +769,15 @@ impl Workspace {
             .iter()
             .map(|t| {
                 let info = self.info(t.focused, cx).cloned().unwrap_or_default();
-                Item::new(info.icon, self.tab_title(t.id, cx), Choice::Tab(t.id)).detail(info.subtitle())
+                {
+                    let title = self.tab_title(t.id, cx);
+                    let detail = info.subtitle(&title);
+                    Item::new(info.icon, title, Choice::Tab(t.id)).detail(detail)
+                }
             })
             .collect();
         let open: Vec<String> = self.panes.values().filter_map(|p| p.view.read(cx).info().cwd.clone()).collect();
-        items.extend(app::state(cx).session.recent.iter().filter(|r| !open.contains(&r.path)).map(|r| {
+        items.extend(app::recent(cx).iter().filter(|r| !open.contains(&r.path)).map(|r| {
             let title = accela_sys::paths::display_path(&r.path);
             Item::new("folder", title, Choice::Folder(r.path.clone())).detail("open in a new tab")
         }));
@@ -776,7 +824,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn edit_config(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn edit_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = crate::config::config_path() else {
             return self.toast("circle-alert", "No config directory: is HOME set?", cx);
         };
@@ -785,8 +833,15 @@ impl Workspace {
         {
             return self.toast("circle-alert", format!("{}: {e}", path.display()), cx);
         }
-        self.toast("file-text", format!("Opening {}", accela_sys::paths::display_path(&path.to_string_lossy())), cx);
-        crate::open_in_editor(&path);
+        // The editor the shell would use, in a tab of its own; else whatever opens files.
+        let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok()).filter(|_| cfg!(unix));
+        if editor.is_none() && crate::open_in_editor(&path) {
+            let shown = accela_sys::paths::display_path(&path.to_string_lossy());
+            return self.toast("file-text", format!("Opening {shown}"), cx);
+        }
+        let mut command = app::split_command(editor.as_deref().unwrap_or("vi"));
+        command.push(path.to_string_lossy().into_owned());
+        self.open_tab(Launch { command: Some(command), ..Default::default() }, None, window, cx);
     }
 
     pub fn dialog(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
@@ -806,9 +861,11 @@ impl Workspace {
     }
 
     fn confirm_paste(&mut self, view: Entity<TerminalView>, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let lines = text.trim_end().lines().count();
-        let mut shown: String = text.trim_end().chars().take(600).map(|c| if c == '\t' { ' ' } else { c }).collect();
-        if shown.len() < text.trim_end().len() {
+        let full = ui::visible(&text);
+        let full = full.trim_end();
+        let lines = full.lines().count();
+        let mut shown: String = full.chars().take(600).collect();
+        if shown.len() < full.len() {
             shown.push('…');
         }
         let dialog = Dialog {
@@ -848,11 +905,17 @@ impl Workspace {
             icon: "circle-alert",
             title: format!("Close this {what}?").into(),
             text: text.into(),
-            detail: Some(running.into_iter().take(8).collect::<Vec<_>>().join("\n").into()),
+            detail: Some(
+                running.iter().take(8).map(|p| ui::visible(p).replace('\n', " ")).collect::<Vec<_>>().join("\n").into(),
+            ),
             confirm: "Close".into(),
             on_confirm: Some(then),
             focus: cx.focus_handle(),
         };
+        // The request may come from the taskbar while the window is minimized: a question
+        // nobody sees would look like a window that refuses to close.
+        window.activate_window();
+        cx.activate(true);
         self.dialog(dialog, window, cx);
     }
 
@@ -1067,6 +1130,11 @@ impl Workspace {
             return cx.stop_propagation();
         }
         let Some(action) = app::state(cx).config.bindings.get(ks.key.as_str(), &ks.modifiers) else { return };
+        if let Some(Overlay::Settings { view, .. }) = &self.overlay
+            && view.read(cx).is_recording()
+        {
+            return;
+        }
         if self.overlay.is_some() {
             // The overlay has the keyboard, but pressing its own shortcut again closes it.
             if matches!(action, Action::Palette | Action::Settings | Action::SwitchTab | Action::Themes) {
@@ -1116,6 +1184,11 @@ impl Workspace {
     }
 
     /// What to restore next time; `None` for windows that aren't part of the session.
+    /// A window that ran one command: it isn't kept, and shells don't belong in it.
+    pub fn is_transient(&self) -> bool {
+        self.transient
+    }
+
     pub fn snapshot(&self, window: &Window, cx: &App) -> Option<WindowState> {
         self.snapshot_with(Some(window.window_bounds()), cx)
     }

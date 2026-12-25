@@ -133,14 +133,16 @@ impl TerminalView {
 
         let placements = self.term.visible_placements();
         let mut images = Vec::with_capacity(placements.len());
+        let mut dropped = Vec::new();
         for (row, p) in &placements {
-            if let Some(tex) = self.term.image(p.image_id).and_then(|img| self.images.get(img)) {
+            if let Some(tex) = self.term.image(p.image_id).and_then(|img| self.images.get(img, &mut dropped)) {
                 images.push((*row, *p, tex));
             }
         }
-        if placements.is_empty() || images.len() < placements.len() {
-            let term = &self.term;
-            self.images.retain(|id| term.image(id).is_some());
+        let term = &self.term;
+        dropped.extend(self.images.retain(|id| term.image(id).is_some()));
+        for tex in dropped {
+            _ = window.drop_image(tex);
         }
 
         // Overlay scrollbar: faint while idle, solid while scrolled back or in use.

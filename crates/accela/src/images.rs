@@ -32,8 +32,9 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
-    /// Texture for `img`, decoding on first use (and when the id is re-transmitted).
-    pub fn get(&mut self, img: &Image) -> Option<Arc<RenderImage>> {
+    /// Texture for `img`, decoding on first use (and when the id is re-transmitted). The one
+    /// it replaces goes to `dropped`, for the window to free.
+    pub fn get(&mut self, img: &Image, dropped: &mut Vec<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
         if let Some((generation, tex)) = self.entries.get(&img.id)
             && *generation == img.generation
         {
@@ -41,13 +42,13 @@ impl ImageCache {
         }
         let tex = to_bgra(img.format, img.width, img.height, &img.data)
             .map(|buf| Arc::new(RenderImage::new(smallvec::smallvec![Frame::new(buf)])));
-        self.entries.insert(img.id, (img.generation, tex.clone()));
+        dropped.extend(self.entries.insert(img.id, (img.generation, tex.clone())).and_then(|(_, old)| old));
         tex
     }
 
-    /// Forget textures for images that are no longer referenced.
-    pub fn retain(&mut self, live: impl Fn(u32) -> bool) {
-        self.entries.retain(|id, _| live(*id));
+    /// Forget textures for images that are no longer referenced, and return them.
+    pub fn retain(&mut self, live: impl Fn(u32) -> bool) -> Vec<Arc<RenderImage>> {
+        self.entries.extract_if(|id, _| !live(*id)).filter_map(|(_, (_, tex))| tex).collect()
     }
 }
 
@@ -88,11 +89,14 @@ mod tests {
             data: Arc::new(vec![1, 2, 3]),
             generation: 1,
         };
-        let a = c.get(&img).unwrap();
-        assert!(Arc::ptr_eq(&a, &c.get(&img).unwrap()));
+        let mut dropped = Vec::new();
+        let a = c.get(&img, &mut dropped).unwrap();
+        assert!(Arc::ptr_eq(&a, &c.get(&img, &mut dropped).unwrap()));
+        assert!(dropped.is_empty());
         img.generation = 2;
-        assert!(!Arc::ptr_eq(&a, &c.get(&img).unwrap()));
-        c.retain(|_| false);
+        assert!(!Arc::ptr_eq(&a, &c.get(&img, &mut dropped).unwrap()));
+        assert!(dropped.len() == 1 && Arc::ptr_eq(&a, &dropped[0]));
+        assert_eq!(c.retain(|_| false).len(), 1);
         assert!(c.entries.is_empty());
     }
 }

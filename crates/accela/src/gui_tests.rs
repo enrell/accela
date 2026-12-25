@@ -485,3 +485,124 @@ fn the_directory_comes_back_when_a_program_lied(cx: &mut TestAppContext) {
         wait_until(cx, &ws, "the truth", |w, cx| at(w, cx) == (None, Some("/usr".into())));
     }
 }
+
+#[gpui::test]
+fn every_dropdown_in_settings_opens(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-,");
+    let settings = ws.read_with(cx, |w, _| match &w.overlay {
+        Some(Overlay::Settings { view, .. }) => view.clone(),
+        _ => panic!("no settings"),
+    });
+    let lists = config::SETTINGS.iter().filter(|s| matches!(s.kind, config::Kind::Choice(_) | config::Kind::Font));
+    let mut opened = 0;
+    for s in lists {
+        settings.update(cx, |v, cx| v.drop_down(s, cx));
+        cx.run_until_parked();
+        opened += 1;
+    }
+    assert!(opened > 5);
+}
+
+fn drag(cx: &mut VisualTestContext, from: gpui::Point<gpui::Pixels>, to: gpui::Point<gpui::Pixels>) {
+    let none = gpui::Modifiers::default();
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, none);
+    // A first nudge starts the drag, the next move is over the target.
+    cx.simulate_mouse_move(from + gpui::point(gpui::px(12.0), gpui::px(12.0)), gpui::MouseButton::Left, none);
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, none);
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, none);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_tab_dragged_onto_a_pane_splits_it(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-t alt-1");
+    cx.run_until_parked();
+    assert_eq!(state(&ws, cx), (vec![1, 1], 0));
+    let second = cx.debug_bounds("tab-1").expect("the second tab").center();
+    let body = ws.read_with(cx, |w, _| w.body_bounds.get());
+    drag(cx, second, body.center() + gpui::point(body.size.width / 3.0, gpui::px(0.0)));
+    assert_eq!(state(&ws, cx), (vec![2], 0), "one tab, split in two");
+}
+
+#[gpui::test]
+fn clicking_a_tab_opens_it_and_renaming_shows_a_field(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    let first = cx.debug_bounds("tab-0").unwrap().center();
+    cx.simulate_click(first, gpui::Modifiers::default());
+    assert_eq!(state(&ws, cx).1, 0);
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.run_until_parked();
+    let field = cx.debug_bounds("rename-field").expect("a field");
+    assert!(field.size.width > gpui::px(80.0), "what is typed must be seen: {field:?}");
+}
+
+#[gpui::test]
+fn the_search_bar_keeps_keys_from_the_program(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let pane = focused(&ws, cx);
+    cx.simulate_input("echo in-t");
+    wait_until(cx, &ws, "the typed line", |w, cx| screen_has(w, cx, pane, "echo in-t"));
+    // None of these may reach the shell: Ctrl+D would end it, Ctrl+C drop the line.
+    cx.simulate_keystrokes("ctrl-shift-f left tab ctrl-c ctrl-d up ctrl-w escape");
+    cx.simulate_input("act");
+    cx.simulate_keystrokes("enter");
+    // The output of the echo, on a line of its own: nothing cut it, moved in it or ended it.
+    wait_until(cx, &ws, "the line to have survived", |w, cx| {
+        w.view(pane).is_some_and(|v| v.read(cx).screen_text().iter().any(|l| l.trim_end() == "in-tact"))
+    });
+    assert_eq!(state(&ws, cx), (vec![1], 0));
+}
+
+#[gpui::test]
+fn a_program_hears_of_a_release_outside_its_pane(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "");
+    let pane = focused(&ws, cx);
+    let terminal = view(&ws, cx, pane);
+    enter(cx, if cfg!(windows) { "echo" } else { "printf '\\033[?1002h\\033[?1006h'; cat" });
+    if cfg!(windows) {
+        return;
+    }
+    wait_until(cx, &ws, "mouse reporting", |_, cx| terminal.read(cx).wants_mouse());
+    let body = ws.read_with(cx, |w, _| w.body_bounds.get());
+    drag(cx, body.center(), gpui::point(gpui::px(5.0), body.center().y));
+    assert_eq!(terminal.read_with(cx, |v, _| v.reported_button()), None, "still held, as far as it knows");
+}
+
+#[gpui::test]
+fn a_new_theme_does_not_fold_an_opened_sidebar(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "sidebar = rail");
+    cx.simulate_keystrokes("ctrl-shift-r");
+    cx.update(|_, cx| {
+        let (c, _) = config::parse("sidebar = rail\ntheme = dracula\nshell = /bin/sh");
+        app::set_config(cx, c, vec![]);
+    });
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |w, _| w.sidebar.mode), SidebarMode::Expanded);
+    cx.simulate_input("kept");
+    cx.simulate_keystrokes("enter");
+    let id = ws.read_with(cx, |w, _| w.tabs.active_id().unwrap());
+    assert_eq!(ws.read_with(cx, |w, cx| w.tab_title(id, cx).to_string()), "kept");
+}
+
+#[gpui::test]
+fn a_new_tab_in_a_group_starts_where_the_group_is(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+    let cwd = dir.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches(['/', '\\']).to_string();
+    let launch = Launch { cwd: Some(cwd.clone()), ..Default::default() };
+    let (ws, cx) = open_with(cx, "", Start::Fresh(launch));
+    cx.simulate_keystrokes("ctrl-shift-g enter");
+    let group = ws.read_with(cx, |w, _| w.tabs.groups()[0].id);
+    cx.update(|window, cx| ws.update(cx, |w, cx| w.open_in_group(group, window, cx)));
+    cx.run_until_parked();
+    ws.read_with(cx, |w, cx| {
+        assert_eq!(w.tabs.list().len(), 2);
+        let tab = &w.tabs.list()[1];
+        assert_eq!(tab.group, Some(group));
+        assert_eq!(w.view(tab.focused).unwrap().read(cx).launch_again().cwd.as_deref(), Some(cwd.as_str()));
+    });
+}

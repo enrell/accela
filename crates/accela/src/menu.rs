@@ -98,7 +98,12 @@ impl Menu {
         if let Some(url) = link {
             let copy = url.clone();
             menu = menu
-                .item("external-link", "Open link", move |_, _, cx| cx.open_url(&url))
+                // With the target in sight: the text of a link can say anything.
+                .item(
+                    "external-link",
+                    format!("Open {}", accela_sys::paths::shorten_path(&url, 40)),
+                    move |_, _, cx| crate::terminal::open_link(&url, cx),
+                )
                 .item("link", "Copy link", move |_, _, cx| app::write_clipboard(cx, copy.clone()))
                 .separator();
         }
@@ -181,9 +186,7 @@ impl Menu {
     ) -> Self {
         let tabs: Vec<TabId> = ws.tabs.list().iter().filter(|t| t.group == Some(id)).map(|t| t.id).collect();
         let mut menu = Self::new(position, window, cx)
-            .item("plus", "New tab here", move |ws, window, cx| {
-                ws.open_tab(crate::Launch::default(), Some(Some(id)), window, cx);
-            })
+            .item("plus", "New tab in this group", move |ws, window, cx| ws.open_in_group(id, window, cx))
             .item("pencil", "Rename…", move |ws, window, cx| ws.start_rename(RenameTarget::Group(id), window, cx));
         menu.entries.push(Entry::Colors(RenameTarget::Group(id)));
         menu.separator()

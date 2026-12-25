@@ -4140,6 +4140,12 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Like [`Self::activate_window`], with the activation token of another process that
+    /// wants this window in front. Only Wayland has such a thing.
+    pub fn activate_window_with_token(&self, token: &str) {
+        self.platform_window.activate_with_token(token);
+    }
+
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();

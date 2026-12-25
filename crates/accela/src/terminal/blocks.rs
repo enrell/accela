@@ -107,7 +107,7 @@ impl TerminalView {
     pub(super) fn sticky_bounds(&self, m: Metrics) -> Bounds<Pixels> {
         let (b, pad) = (self.grid_bounds, px(self.config.padding));
         let origin = gpui::point(b.left() - pad, b.top() - pad);
-        Bounds::new(origin, gpui::size(b.size.width + pad * 2.0, m.cell_h + pad + px(6.0)))
+        Bounds::new(origin, gpui::size(b.size.width + pad * 2.0, m.cell_h + pad))
     }
 
     pub fn command_at(&self, pos: Point<Pixels>) -> Option<BlockRef> {

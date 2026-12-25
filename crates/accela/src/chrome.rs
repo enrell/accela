@@ -20,8 +20,8 @@ const SHADOW: f32 = 12.0;
 const ROUNDING: f32 = 12.0;
 
 /// Whether accela draws the window buttons, on this system and right now.
-fn owns_buttons(window: &Window, cx: &gpui::App) -> bool {
-    if app::state(cx).config.decorations == DecorationsMode::System {
+fn owns_buttons(mode: DecorationsMode, window: &Window) -> bool {
+    if mode == DecorationsMode::System {
         return false;
     }
     cfg!(windows) || matches!(window.window_decorations(), Decorations::Client { .. })
@@ -244,6 +244,35 @@ impl Workspace {
                     .child(div().min_w_0().truncate().child(b))
             }));
         let zoomed = tab.is_some_and(|t| t.zoomed);
+        // With the sidebar hidden, this is the only thing that says which tab this is.
+        let which = tab.filter(|_| hidden).map(|t| {
+            let position = self.tabs.index(t.id).map_or(0, |i| i + 1);
+            let count = self.tabs.list().len();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .pr(px(10.0))
+                .child(
+                    div().max_w(px(240.0)).truncate().font_weight(FontWeight::MEDIUM).child(self.tab_title(t.id, cx)),
+                )
+                .when(count > 1, |d| {
+                    d.child(
+                        still(div().id("tab-count"))
+                            .px(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(skin.hover)
+                            .text_size(px(11.0))
+                            .text_color(skin.muted)
+                            .cursor_pointer()
+                            .child(format!("{position}/{count}"))
+                            .on_click(press(Action::SwitchTab)),
+                    )
+                })
+        });
+        let free = self.overlay.is_none();
+        let news = !self.badges.is_empty();
         let bar = div()
             .id("title-bar")
             .flex_none()
@@ -255,17 +284,29 @@ impl Workspace {
             .gap(px(2.0))
             .when(hidden, |d| {
                 d.pl(px(8.0))
-                    .child(tool("show-sidebar", "panel-left", "Show the sidebar", Action::HideSidebar))
-                    .child(div().w(px(6.0)))
+                    .child(
+                        div()
+                            .relative()
+                            .child(tool("show-sidebar", "panel-left", "Show the sidebar", Action::HideSidebar))
+                            // Something happened in a tab that can't be seen.
+                            .when(news, |d| {
+                                let dot = div().absolute().top(px(3.0)).right(px(3.0)).size(px(6.0));
+                                d.child(dot.rounded_full().bg(skin.accent))
+                            }),
+                    )
+                    .child(div().w(px(8.0)))
             })
+            .children(which)
             .child(div().flex_1().min_w_0().h_full().flex().items_center().child(place))
-            .when(zoomed, |d| d.child(tool("unzoom", "minimize-pane", "Show every pane", Action::ZoomPane)))
-            .child(tool("split-right", "split-right", "Split right", Action::SplitRight))
-            .child(tool("split-down", "split-down", "Split down", Action::SplitDown))
-            .child(tool("palette", "command", "Command palette", Action::Palette))
+            .when(free, |d| {
+                d.when(zoomed, |d| d.child(tool("unzoom", "minimize-pane", "Show every pane", Action::ZoomPane)))
+                    .child(tool("split-right", "split-right", "Split right", Action::SplitRight))
+                    .child(tool("split-down", "split-down", "Split down", Action::SplitDown))
+                    .child(tool("palette", "command", "Command palette", Action::Palette))
+            })
             .child(div().w(px(6.0)));
         let bar = self.drag_area(bar, cx);
-        if owns_buttons(window, cx) { bar.child(self.window_buttons(skin, window)) } else { bar }
+        if owns_buttons(self.decorations, window) { bar.child(self.window_buttons(skin, window)) } else { bar }
     }
 
     fn on_divider_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -470,23 +511,26 @@ impl Workspace {
             Overlay::Settings { view, .. } => (false, true, view.clone().into_any_element()),
             Overlay::Dialog(d) => (false, true, self.render_dialog(d, skin, cx).into_any_element()),
         };
-        let shade = if skin.dark { 0.45 } else { 0.25 };
-        Some(
-            deferred(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .p(px(24.0))
-                    .when(top, |d| d.pt(px(TITLE_BAR + 24.0)))
-                    .when(!top, |d| d.justify_center())
-                    .when(scrim, |d| d.bg(gpui::hsla(0.0, 0.0, 0.0, shade)).occlude())
-                    .child(body),
-            )
-            .with_priority(1),
-        )
+        let shade = gpui::hsla(0.0, 0.0, 0.0, if skin.dark { 0.45 } else { 0.25 });
+        // Not `deferred`: it's drawn after the rest anyway, and what's inside (dropdowns)
+        // needs to defer itself. The title bar is only dimmed, so that the window can still
+        // be moved, minimized and closed while a sheet is open.
+        let sheet = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .top(px(if scrim { TITLE_BAR } else { 0.0 }))
+            .flex()
+            .flex_col()
+            .items_center()
+            .p(px(24.0))
+            .when(top, |d| d.pt(px(TITLE_BAR + 24.0)))
+            .when(!top, |d| d.justify_center())
+            .when(scrim, |d| d.bg(shade).occlude())
+            .child(body);
+        let dimmed_title = scrim.then(|| div().absolute().top_0().left_0().right_0().h(px(TITLE_BAR)).bg(shade));
+        Some(div().absolute().inset_0().children(dimmed_title).child(sheet))
     }
 
     fn render_toasts(&self, skin: &Skin) -> impl IntoElement + use<> {
@@ -586,6 +630,8 @@ impl Render for Workspace {
         div()
             .size_full()
             .capture_key_down(cx.listener(Self::on_key))
+            // The sidebar shows tab numbers while Alt is held.
+            .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
             .on_action(cx.listener(|this, _: &crate::CloseWindow, window, cx| this.request_close(window, cx)))
             .on_mouse_move(cx.listener(|this, ev, window, cx| {
                 this.on_divider_move(ev, window, cx);

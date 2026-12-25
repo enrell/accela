@@ -1,7 +1,10 @@
 //! Keyboard hints: every link, path, hash and address on screen gets a letter; typing it
 //! opens or copies that text without touching the mouse.
 
-use super::{TerminalEvent, TerminalView, mouse::safe_url};
+use super::{
+    TerminalEvent, TerminalView,
+    mouse::{open_link, safe_url},
+};
 use crate::app;
 use accela_vt::hints::{self, Hint, HintKind};
 use gpui::{Context, Keystroke};
@@ -86,7 +89,7 @@ impl TerminalView {
         let short: String = target.chars().take(80).collect();
         if hint.kind == HintKind::Url && safe_url(&target) {
             cx.emit(TerminalEvent::Toast("external-link", format!("Opening {short}").into()));
-            return cx.open_url(&target);
+            return open_link(&target, cx);
         }
         app::write_clipboard(cx, target);
         cx.emit(TerminalEvent::Toast("copy", format!("Copied {short}").into()));

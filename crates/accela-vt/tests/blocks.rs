@@ -731,3 +731,19 @@ fn bracketed_paste_does_not_outlive_the_command() {
     t.feed(format!("\x1b[?2004l\r\n\x1b]133;D;130\x07\x1b[?2004h{PROMPT}").as_bytes());
     assert!(t.modes().bracketed_paste);
 }
+
+#[test]
+fn the_edited_line_is_blanked_before_a_new_width() {
+    let mut t = term(20, 8);
+    t.feed(format!("above\r\n{PROMPT}a long command that wraps twice over").as_bytes());
+    t.erase_edited_line();
+    t.resize(30, 8);
+    let text = t.screen_text().join("\n");
+    assert_eq!(text.trim_end(), "above", "{text}");
+    // Not while a command runs: that's output, and nothing would draw it again.
+    run(&mut t, "make", "building\r\n", 0);
+    t.feed(format!("{PROMPT}\r\n\x1b]133;C\x07output").as_bytes());
+    let running = t.screen_text();
+    t.erase_edited_line();
+    assert_eq!(t.screen_text(), running);
+}

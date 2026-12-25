@@ -11,6 +11,7 @@ mod paint;
 
 pub use info::{PaneInfo, Status};
 pub use keyboard::Input;
+pub use mouse::open_link;
 
 use crate::Launch;
 use crate::app;
@@ -271,6 +272,12 @@ impl TerminalView {
         })
         .detach();
         cx.observe_global::<app::AppState>(Self::on_app_state).detach();
+        cx.on_release(|view, cx| {
+            for tex in view.images.retain(|_| false) {
+                cx.drop_image(tex, None);
+            }
+        })
+        .detach();
 
         let mut term = Term::with_scrollback(80, 24, config.scrollback);
         if let Some(p) = &problem {
@@ -582,6 +589,13 @@ impl TerminalView {
         let (cw, ch) = (f32::from(m.cell_w).round() as u16, f32::from(m.cell_h).round() as u16);
         self.term.set_cell_size(cw, ch);
         if cols != self.term.cols() || rows != self.term.rows() {
+            // These shells draw the line again when told of a new size; ConPTY repaints.
+            if cfg!(unix)
+                && cols != self.term.cols()
+                && matches!(self.shell, ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish)
+            {
+                self.term.erase_edited_line();
+            }
             self.term.resize(cols, rows);
             self.selection = None;
             self.hints = None;
