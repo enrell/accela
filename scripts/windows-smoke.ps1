@@ -45,6 +45,7 @@ function Show-Evidence {
     $app.Refresh()
     Write-Host "accela $($app.Id): exited $($app.HasExited), code $(if ($app.HasExited) { '0x{0:x8}' -f $app.ExitCode })"
     Get-Content (Join-Path $Out 'stderr.txt') -ErrorAction SilentlyContinue | Write-Host
+    Get-Content (Join-Path $home_ 'crash.log') -ErrorAction SilentlyContinue | Write-Host
     Start-Sleep 3
     Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $started } -ErrorAction SilentlyContinue |
         Where-Object Message -match 'accela' | ForEach-Object { Write-Host "$($_.ProviderName) $($_.Id): $($_.Message)" }

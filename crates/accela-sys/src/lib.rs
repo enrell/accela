@@ -3,6 +3,7 @@
 //! against the real system.
 
 pub mod console;
+pub mod crash;
 pub mod git;
 pub mod integration;
 pub mod ipc;

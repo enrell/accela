@@ -529,6 +529,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Some(dir) = accela_sys::paths::state_dir() {
+        accela_sys::crash::report_to(&dir);
+    }
     let (config, warnings) = config::load();
     for w in &warnings {
         eprintln!("accela: config: {w}");
