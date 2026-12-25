@@ -49,6 +49,8 @@ after a pause is drawn at once; the ones that follow keep the pace of the displa
 - Windows: the top edge resizes, drags may cross the bar, and `start_window_move`,
   `start_window_resize` and `show_window_menu` work.
 - Linux: the window redraws when only its decorations or maximized state change.
+- `Window::activate_window_with_token`: a second launch passes its xdg-activation token, so the
+  running window may come to the front.
 
 ## Text
 
