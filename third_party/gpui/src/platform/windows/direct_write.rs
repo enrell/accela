@@ -1534,10 +1534,32 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         };
 
         let glyph_ids = unsafe { std::slice::from_raw_parts(glyphrun.glyphIndices, glyph_count) };
-        let glyph_advances =
-            unsafe { std::slice::from_raw_parts(glyphrun.glyphAdvances, glyph_count) };
-        let glyph_offsets =
-            unsafe { std::slice::from_raw_parts(glyphrun.glyphOffsets, glyph_count) };
+        // Both are optional: DirectWrite passes null when the font's own advances apply and no
+        // glyph is moved. A slice over null would be read as memory.
+        let design_advances;
+        let glyph_advances = if glyphrun.glyphAdvances.is_null() {
+            let mut metrics = vec![DWRITE_GLYPH_METRICS::default(); glyph_count];
+            let mut font_metrics = unsafe { std::mem::zeroed() };
+            unsafe {
+                font_face.GetMetrics(&mut font_metrics);
+                font_face.GetDesignGlyphMetrics(
+                    glyphrun.glyphIndices,
+                    glyphrun.glyphCount,
+                    metrics.as_mut_ptr(),
+                    false,
+                )?;
+            }
+            let scale = glyphrun.fontEmSize / font_metrics.Base.designUnitsPerEm as f32;
+            design_advances = metrics
+                .iter()
+                .map(|m| m.advanceWidth as f32 * scale)
+                .collect::<Vec<_>>();
+            &design_advances[..]
+        } else {
+            unsafe { std::slice::from_raw_parts(glyphrun.glyphAdvances, glyph_count) }
+        };
+        let glyph_offsets = (!glyphrun.glyphOffsets.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(glyphrun.glyphOffsets, glyph_count) });
         let cluster_map =
             unsafe { std::slice::from_raw_parts(desc.clusterMap, desc.stringLength as usize) };
 
@@ -1560,7 +1582,8 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 glyphs.push(ShapedGlyph {
                     id,
                     position: point(
-                        px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
+                        px(context.width
+                            + glyph_offsets.map_or(0.0, |o| o[this_glyph_idx].advanceOffset)),
                         px(0.0),
                     ),
                     index: context.index_converter.utf8_ix,

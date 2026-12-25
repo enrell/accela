@@ -54,6 +54,8 @@ after a pause is drawn at once; the ones that follow keep the pace of the displa
 
 ## Text
 
+- Windows: a glyph run without offsets or advances (both optional in DirectWrite) no longer
+  reads through a null pointer, which ended the process while truncating text.
 - `shape_line` with a forced width puts every character exactly on the grid (upstream counts
   glyphs, tolerates a pixel of error and leaves the line's width wrong).
 - Truncated text gets its "…" (upstream reused a measurement made without a width).
