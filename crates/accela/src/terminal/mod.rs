@@ -43,6 +43,8 @@ const EARLY_EXIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, PartialEq)]
 struct Metrics {
     font_size: f32,
+    /// The display's: cells are whole device pixels, which differ between monitors.
+    scale: f32,
     cell_w: Pixels,
     cell_h: Pixels,
 }
@@ -561,6 +563,7 @@ impl TerminalView {
     fn metrics(&mut self, window: &mut Window) -> Metrics {
         if let Some(m) = self.metrics
             && m.font_size == self.font_size
+            && m.scale == window.scale_factor()
         {
             return m;
         }
@@ -572,7 +575,7 @@ impl TerminalView {
         let scale = window.scale_factor();
         let cell_w = px((f32::from(cell_w) * scale).round().max(1.0) / scale);
         let cell_h = px((self.font_size * self.config.line_height * scale).round().max(1.0) / scale);
-        let m = Metrics { font_size: self.font_size, cell_w, cell_h };
+        let m = Metrics { font_size: self.font_size, scale, cell_w, cell_h };
         self.metrics = Some(m);
         m
     }

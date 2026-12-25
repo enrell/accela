@@ -587,7 +587,7 @@ pub fn edit(text: &str, key: &str, value: Option<&str>) -> String {
         (None, Some(v)) => lines.push(format!("{key} = {v}")),
         (None, None) => {}
     }
-    finish(lines)
+    finish(text, lines)
 }
 
 /// Bind `chord` to `action` (an action name, or `none`), replacing an earlier `bind` of
@@ -599,12 +599,14 @@ pub fn edit_binding(text: &str, chord: &str, action: &str) -> String {
     };
     let mut lines: Vec<String> = text.lines().filter(|l| !same(l)).map(str::to_string).collect();
     lines.push(format!("bind = {chord} {action}"));
-    finish(lines)
+    finish(text, lines)
 }
 
-fn finish(lines: Vec<String>) -> String {
-    let mut s = lines.join("\n");
-    s.push('\n');
+/// With the line endings the file had: Notepad's stay Notepad's.
+fn finish(old: &str, lines: Vec<String>) -> String {
+    let end = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut s = lines.join(end);
+    s.push_str(end);
     s
 }
 
@@ -635,6 +637,12 @@ pub fn template() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_keeps_the_line_endings() {
+        assert_eq!(edit("opacity = 1\r\n# hi\r\n", "opacity", Some("0.9")), "opacity = 0.9\r\n# hi\r\n");
+        assert_eq!(edit_binding("a = b\r\n", "ctrl+x", "none"), "a = b\r\nbind = ctrl+x none\r\n");
+    }
 
     #[test]
     fn empty_is_default() {
