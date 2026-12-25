@@ -1,7 +1,8 @@
 # Install accela for the current user on Windows: no administrator needed.
 #
 #   scripts\install.ps1                build an optimized binary and install it
-#   .\install.ps1                      in an unpacked release: install the files next to it
+#   install.cmd                        in an unpacked release: install the files next to it
+#                                      (a plain .ps1 is refused by Windows' default policy)
 #   ... -Uninstall                     remove what this script installs (not your config)
 #
 # Adds a Start Menu entry, "Open in accela" to the folder menu, and accela to PATH.

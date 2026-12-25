@@ -49,13 +49,15 @@ Name: "{userprograms}\accela"; Filename: "{app}\accela.exe"; WorkingDir: "{%USER
 Name: "{userdesktop}\accela"; Filename: "{app}\accela.exe"; WorkingDir: "{%USERPROFILE}"; AppUserModelID: "enrell.accela"; Tasks: desktopicon
 
 [Registry]
-#macro FolderMenu(Key) \
-  'Root: HKCU; Subkey: "Software\Classes\' + Key + '\shell\accela"; ValueType: string; ValueData: "Open in accela"; Flags: uninsdeletekey; Tasks: contextmenu' + NewLine + \
-  'Root: HKCU; Subkey: "Software\Classes\' + Key + '\shell\accela"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\accela.exe"""; Tasks: contextmenu' + NewLine + \
-  'Root: HKCU; Subkey: "Software\Classes\' + Key + '\shell\accela\command"; ValueType: string; ValueData: """{app}\accela.exe"" -d ""%V\."""; Tasks: contextmenu'
-#emit FolderMenu("Directory")
-#emit FolderMenu("Directory\Background")
-#emit FolderMenu("Drive")
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\accela"; ValueType: string; ValueData: "Open in accela"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\accela"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\accela.exe"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\accela\command"; ValueType: string; ValueData: """{app}\accela.exe"" -d ""%V\."""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\accela"; ValueType: string; ValueData: "Open in accela"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\accela"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\accela.exe"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\accela\command"; ValueType: string; ValueData: """{app}\accela.exe"" -d ""%V\."""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\accela"; ValueType: string; ValueData: "Open in accela"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\accela"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\accela.exe"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\accela\command"; ValueType: string; ValueData: """{app}\accela.exe"" -d ""%V\."""; Tasks: contextmenu
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: path; Check: NotInPath
 
 [Run]

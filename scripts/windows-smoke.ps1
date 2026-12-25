@@ -29,11 +29,15 @@ public static class Native {
 [Native]::SetProcessDPIAware() | Out-Null
 
 function Save-Screen($name) {
+    # Also in the log, small, for whoever can read logs but not download artifacts.
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $bmp.Save((Join-Path $Out "$name.png"))
+    $jpeg = New-Object IO.MemoryStream
+    $bmp.Save($jpeg, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    Write-Host "SCREEN $name $([Convert]::ToBase64String($jpeg.ToArray()))"
     $g.Dispose(); $bmp.Dispose()
 }
 function Wait-For($what, $seconds, [scriptblock] $cond) {
@@ -59,7 +63,9 @@ try {
 
     # Typed into the window, run by the shell, observed from outside.
     $proof = Join-Path $home_ 'proof.txt'
-    Send-Keys "echo hello > `"$proof`"{ENTER}"
+    # SendKeys reads some characters as keys: `~` (as in RUNNER~1) is Enter.
+    $typed = $proof -replace '[+^%~(){}\[\]]', '{$0}'
+    Send-Keys "echo hello > `"$typed`"{ENTER}"
     Wait-For 'typing to reach the shell' 20 { Test-Path $proof }
 
     # A second launch hands over to the first and leaves.

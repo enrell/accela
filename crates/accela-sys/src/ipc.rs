@@ -59,6 +59,15 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Clients served at the same time; more are turned away.
 const MAX_CLIENTS: usize = 16;
 
+/// Whether this process runs as administrator while the user's others don't. Such an accela is
+/// an instance of its own and must keep its state apart, too. (On Unix that's another user.)
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    return sys::is_elevated();
+    #[cfg(not(windows))]
+    false
+}
+
 /// Hand `msg` to the running instance. `Ok(None)` if there isn't one; an error if there is
 /// but it doesn't answer within about a second, or is somebody else's.
 pub fn send(msg: &Message) -> io::Result<Option<Reply>> {
@@ -618,20 +627,11 @@ mod sys {
         }
 
         pub fn named(instance: &str) -> io::Result<Self> {
-            let token = unsafe {
-                let mut h = null_mut();
-                check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h))?;
-                OwnedHandle::from_raw_handle(h)
-            };
+            let token = own_token()?;
             let user = token_info(&token, TokenUser)?;
             let user = unsafe { sid_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)? };
             let session = token_info(&token, TokenSessionId)?[0] as u32;
-            let label = token_info(&token, TokenIntegrityLevel)?;
-            let level = unsafe {
-                let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-                *GetSidSubAuthority(sid, (*GetSidSubAuthorityCount(sid) as u32).saturating_sub(1))
-            };
-            const HIGH: u32 = 0x3000;
+            let level = integrity(&token)?;
             let admin = if level >= HIGH { "-admin" } else { "" };
             Ok(Self {
                 name: format!(r"\\.\pipe\accela-{user}-{session}{admin}{BUILD}{instance}"),
@@ -642,6 +642,26 @@ mod sys {
                 user,
             })
         }
+    }
+
+    const HIGH: u32 = 0x3000;
+
+    fn own_token() -> io::Result<OwnedHandle> {
+        let mut h = null_mut();
+        check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) })?;
+        Ok(unsafe { OwnedHandle::from_raw_handle(h) })
+    }
+
+    fn integrity(token: &OwnedHandle) -> io::Result<u32> {
+        let label = token_info(token, TokenIntegrityLevel)?;
+        Ok(unsafe {
+            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            *GetSidSubAuthority(sid, (*GetSidSubAuthorityCount(sid) as u32).saturating_sub(1))
+        })
+    }
+
+    pub fn is_elevated() -> bool {
+        own_token().and_then(|t| integrity(&t)).is_ok_and(|level| level >= HIGH)
     }
 
     fn check(ok: i32) -> io::Result<()> {

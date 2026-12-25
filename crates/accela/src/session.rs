@@ -8,6 +8,8 @@ use std::path::PathBuf;
 /// More than anyone keeps open; bounds what a damaged file can make us start.
 const MAX_PANES: usize = 128;
 const MAX_RECENT: usize = 100;
+/// Beyond this, being visited more doesn't say anything.
+const MAX_VISITS: u32 = 1000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -134,7 +136,7 @@ impl Session {
             Some(i) => self.recent.remove(i),
             None => Recent { path: path.to_string(), visits: 0 },
         };
-        entry.visits += 1;
+        entry.visits = (entry.visits + 1).min(MAX_VISITS);
         // Frequent directories stay near the top, but the newest is always within reach.
         let at = self.recent.iter().position(|r| r.visits <= entry.visits * 2).unwrap_or(self.recent.len());
         self.recent.insert(at.min(9), entry);
@@ -143,7 +145,9 @@ impl Session {
 }
 
 fn path() -> Option<PathBuf> {
-    Some(accela_sys::paths::state_dir()?.join("session.json"))
+    // As administrator, accela is a program apart with tabs of its own.
+    let name = if accela_sys::ipc::is_elevated() { "session-admin.json" } else { "session.json" };
+    Some(accela_sys::paths::state_dir()?.join(name))
 }
 
 /// The saved session, or an empty one if there is none or it can't be read.

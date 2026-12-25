@@ -263,9 +263,19 @@ fn collect_session(cx: &mut App) -> Option<Session> {
     Some(session)
 }
 
-pub fn visit_dir(cx: &mut App, path: &str) {
-    cx.global_mut::<AppState>().session.visit(path);
-    save_session_soon(cx);
+/// Remember a folder for the palette, once it's known to exist.
+pub fn visit_dir(cx: &mut App, path: Option<String>) {
+    let Some(path) = path.filter(|p| !p.starts_with(r"\\") && !p.starts_with("//")) else { return };
+    let exists = cx.background_executor().spawn(async move { std::path::Path::new(&path).is_dir().then_some(path) });
+    cx.spawn(async move |cx| {
+        if let Some(path) = exists.await {
+            let _ = cx.update(|cx| {
+                cx.global_mut::<AppState>().session.visit(&path);
+                save_session_soon(cx);
+            });
+        }
+    })
+    .detach();
 }
 
 // ---- primary selection ----

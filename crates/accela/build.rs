@@ -12,6 +12,7 @@ fn main() {
     embed_icons(&out);
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("windows") => windows_resources(&out),
+        #[cfg(unix)]
         Ok("linux") => link_xkbcommon(&out),
         _ => {}
     }
@@ -76,6 +77,7 @@ END
     embed_resource::compile(&file, embed_resource::NONE).manifest_required().expect("compile resources");
 }
 
+#[cfg(unix)]
 fn link_xkbcommon(out: &Path) {
     let dirs = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/lib/aarch64-linux-gnu"];
     if dirs.iter().any(|d| Path::new(d).join("libxkbcommon-x11.so").exists()) {
@@ -87,7 +89,6 @@ fn link_xkbcommon(out: &Path) {
     };
     let link = out.join("libxkbcommon-x11.so");
     let _ = std::fs::remove_file(&link);
-    #[cfg(unix)]
     if std::os::unix::fs::symlink(&runtime, &link).is_ok() {
         println!("cargo:rustc-link-search=native={}", out.display());
     }

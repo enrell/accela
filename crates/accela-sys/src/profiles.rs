@@ -106,9 +106,11 @@ pub fn command_for(profile: &Profile, cwd: Option<&str>) -> (String, Vec<String>
     (profile.program.clone(), args, cwd.and_then(existing_dir).or_else(std::env::home_dir))
 }
 
+/// Not on another machine: `path` may come from a program's output, and asking whether it
+/// exists would already contact the server (and block for as long as that takes).
 fn existing_dir(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
-    (path.is_absolute() && path.is_dir()).then(|| path.to_path_buf())
+    (path.is_absolute() && !crate::git::is_remote(path) && path.is_dir()).then(|| path.to_path_buf())
 }
 
 /// OSC 7 URLs say `/C:/Users/me` where Windows says `C:\Users\me`.
@@ -879,6 +881,16 @@ mod tests {
             let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).filter(|n| *n != "Git Bash").collect();
             assert_eq!(names, ["Command Prompt"]);
             assert!(!platform::wsl_needs_setup(r"Software\accela-no-such-key", None));
+        }
+
+        #[test]
+        fn shares_are_never_touched() {
+            // Reserved names: a lookup would take seconds, if it didn't leak credentials.
+            let start = std::time::Instant::now();
+            for path in [r"\\server.invalid\share", "//server.invalid/share", r"\\?\UNC\server.invalid\share"] {
+                assert_eq!(existing_dir(path), None, "{path}");
+            }
+            assert!(start.elapsed() < std::time::Duration::from_millis(200));
         }
 
         #[test]

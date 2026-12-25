@@ -721,3 +721,13 @@ fn clear_without_shell_integration_and_on_the_alternate_screen() {
     t.clear_history();
     assert_eq!((t.scrollback().len(), t.screen_text()), (0, vec!["2".to_string(), "3".into()]));
 }
+
+#[test]
+fn bracketed_paste_does_not_outlive_the_command() {
+    let mut t = term(40, 12);
+    run(&mut t, "cat evil", "\x1b[?2004h", 0);
+    assert!(!t.modes().bracketed_paste);
+    // bash turns it on before it draws the prompt, so the prompt must not turn it off.
+    t.feed(format!("\x1b[?2004l\r\n\x1b]133;D;130\x07\x1b[?2004h{PROMPT}").as_bytes());
+    assert!(t.modes().bracketed_paste);
+}

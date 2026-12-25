@@ -13,7 +13,7 @@ use crate::panes::{Axis, Dir, Node};
 use crate::session::{GroupState, Layout, PaneState, TabState, WindowState};
 use crate::settings::{Page, SettingsEvent, SettingsView};
 use crate::tabs::{Group, GroupId, Place, TabId, Tabs};
-use crate::terminal::{PaneInfo, Status, TerminalEvent, TerminalView};
+use crate::terminal::{self, PaneInfo, Status, TerminalEvent, TerminalView};
 use crate::text_field::TextField;
 use crate::themes;
 use crate::{Launch, ui};
@@ -184,6 +184,10 @@ impl Workspace {
             this.update(cx, |ws, cx| ws.confirm_window_close(window, cx)).unwrap_or(true)
         });
         ws.show_warnings(cx);
+        if ws.tabs.is_empty() {
+            // Not even one shell: there's nothing to show.
+            ws.close_window(window, cx);
+        }
         ws
     }
 
@@ -208,12 +212,22 @@ impl Workspace {
 
     // ---- panes ----
 
-    fn spawn(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> EntityId {
-        let view = cx.new(|cx| TerminalView::new(launch, window, cx));
+    /// Start a terminal. When the system has nothing left to start it with (a runaway build in
+    /// another tab, say), what's open must survive: say so and carry on.
+    fn spawn(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Option<EntityId> {
+        let started = match terminal::start(launch, cx) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accela: cannot start a shell: {e}");
+                self.toast("circle-alert", format!("Cannot start a shell: {e}"), cx);
+                return None;
+            }
+        };
+        let view = cx.new(|cx| TerminalView::new(started, window, cx));
         let events = cx.subscribe_in(&view, window, Self::on_terminal_event);
         let id = view.entity_id();
         self.panes.insert(id, Pane { view, _events: events });
-        id
+        Some(id)
     }
 
     pub fn view(&self, pane: EntityId) -> Option<&Entity<TerminalView>> {
@@ -324,7 +338,7 @@ impl Workspace {
     pub fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.current(window, cx) else { return };
         let launch = self.launch_here(window, cx);
-        let id = self.spawn(launch, window, cx);
+        let Some(id) = self.spawn(launch, window, cx) else { return };
         if let Some(tab) = self.tabs.active_mut() {
             tab.root.split(target, id, axis);
             tab.zoomed = false;
@@ -371,11 +385,11 @@ impl Workspace {
         group: Option<Option<GroupId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> TabId {
-        let pane = self.spawn(launch, window, cx);
-        let id = self.tabs.insert(Node::Leaf(pane), pane, group);
-        self.activate(id, window, cx);
-        id
+    ) {
+        if let Some(pane) = self.spawn(launch, window, cx) {
+            let id = self.tabs.insert(Node::Leaf(pane), pane, group);
+            self.activate(id, window, cx);
+        }
     }
 
     pub fn activate(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -417,8 +431,9 @@ impl Workspace {
     fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.closed.pop() {
             Some(state) => {
-                let id = self.restore_tab(state, None, window, cx);
-                self.activate(id, window, cx);
+                if let Some(id) = self.restore_tab(state, None, window, cx) {
+                    self.activate(id, window, cx);
+                }
             }
             None => self.toast("history", "No closed tabs to reopen", cx),
         }
@@ -1135,7 +1150,7 @@ impl Workspace {
         let ids: Vec<TabId> = state
             .tabs
             .into_iter()
-            .map(|t| {
+            .filter_map(|t| {
                 let group = t.group.and_then(|g| groups.get(g).copied());
                 self.restore_tab(t, Some(group), window, cx)
             })
@@ -1155,30 +1170,37 @@ impl Workspace {
         group: Option<Option<GroupId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> TabId {
+    ) -> Option<TabId> {
         let layout = t.layout.into_node();
-        let root = self.spawn_layout(&layout, window, cx);
+        let root = self.spawn_layout(&layout, window, cx)?;
         let leaves = root.leaves();
         let id = self.tabs.insert(root, leaves[t.focused.min(leaves.len() - 1)], group);
         if let Some(tab) = self.tabs.get_mut(id) {
             tab.name = t.name.filter(|n| !n.is_empty());
             tab.color = t.color;
         }
-        id
+        Some(id)
     }
 
-    fn spawn_layout(&mut self, n: &Node<PaneState>, window: &mut Window, cx: &mut Context<Self>) -> Node<EntityId> {
+    fn spawn_layout(
+        &mut self,
+        n: &Node<PaneState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Node<EntityId>> {
         match n {
             Node::Leaf(p) => {
                 let profile = p.profile.as_deref().and_then(|id| app::state(cx).profile(id));
-                Node::Leaf(self.spawn(Launch { profile, cwd: p.cwd.clone(), command: None }, window, cx))
+                self.spawn(Launch { profile, cwd: p.cwd.clone(), command: None }, window, cx).map(Node::Leaf)
             }
-            Node::Split { axis, ratio, a, b } => Node::Split {
-                axis: *axis,
-                ratio: *ratio,
-                a: Box::new(self.spawn_layout(a, window, cx)),
-                b: Box::new(self.spawn_layout(b, window, cx)),
-            },
+            Node::Split { axis, ratio, a, b } => {
+                match (self.spawn_layout(a, window, cx), self.spawn_layout(b, window, cx)) {
+                    (Some(a), Some(b)) => {
+                        Some(Node::Split { axis: *axis, ratio: *ratio, a: Box::new(a), b: Box::new(b) })
+                    }
+                    (a, b) => a.or(b),
+                }
+            }
         }
     }
 

@@ -6,7 +6,9 @@ use crate::bindings::Action;
 use crate::config::SidebarMode;
 use crate::panes::{Dir, Node};
 use crate::tabs::Place;
+#[cfg_attr(windows, allow(unused_imports))] // some tests are for Unix only
 use crate::terminal::{Status, TerminalView};
+#[cfg_attr(windows, allow(unused_imports))]
 use crate::workspace::{Badge, Overlay, Start, Workspace};
 use crate::{Launch, config};
 use accela_sys::profiles::{Profile, ShellKind};
@@ -230,7 +232,8 @@ fn renaming_a_tab(cx: &mut TestAppContext) {
     wait_until(cx, &ws, "the shell to have the keyboard", |w, cx| screen_has(w, cx, pane, "typed-in-shell"));
     // Clearing the name goes back to the automatic title.
     cx.simulate_keystrokes("ctrl-shift-r backspace enter");
-    assert_eq!(title(&ws, cx), automatic);
+    // (While the echo is still running, the automatic title is the command.)
+    wait_until(cx, &ws, "the automatic title", |w, cx| w.tab_title(id, cx) == automatic.as_str());
 }
 
 #[gpui::test]
@@ -458,5 +461,27 @@ impl NewWorkspace for gpui::App {
 impl Workspace {
     fn snapshot_for_test(&self, cx: &gpui::App) -> Option<crate::session::WindowState> {
         self.snapshot_with(None, cx)
+    }
+}
+
+/// An ssh that has ended must not leave the tab on the remote machine, nor may a file that
+/// is only printed move it anywhere.
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn the_directory_comes_back_when_a_program_lied(cx: &mut TestAppContext) {
+    if !std::path::Path::new("/bin/bash").exists() {
+        return;
+    }
+    let (ws, cx) = open(cx, "shell = /bin/bash\nshell_integration = false");
+    let pane = focused(&ws, cx);
+    enter(cx, "cd /usr && printf '\\033]7;file://%s/usr\\a' \"$HOSTNAME\"");
+    let at = |w: &Workspace, cx: &gpui::App| {
+        let info = w.info(pane, cx).unwrap().clone();
+        (info.host, info.cwd)
+    };
+    wait_until(cx, &ws, "/usr", |w, cx| at(w, cx) == (None, Some("/usr".into())));
+    for lie in ["file://evil.example/srv/www", "file:///etc"] {
+        enter(cx, &format!("printf '\\033]7;{lie}\\a'; echo lied"));
+        wait_until(cx, &ws, "the truth", |w, cx| at(w, cx) == (None, Some("/usr".into())));
     }
 }

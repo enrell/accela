@@ -67,10 +67,49 @@ impl PaneInfo {
     }
 }
 
-pub(super) struct Probe {
+struct Probe {
     process: Option<process::Process>,
     git: Option<git::GitInfo>,
     cwd: Option<String>,
+    /// Where the shell really is, when that isn't what was reported last.
+    correction: Option<String>,
+}
+
+/// What the terminal believes, to be checked.
+struct Belief {
+    pid: u32,
+    group: Option<u32>,
+    /// The directory last reported, if it's on this machine.
+    cwd: Option<String>,
+    /// It was reported for another machine.
+    remote: bool,
+    /// The last one on this machine.
+    fallback: Option<String>,
+    /// The pane runs a shell on this machine, so what it starts can be seen from here.
+    shell: bool,
+    /// And the shell's own process moves with `cd`, which PowerShell's doesn't.
+    follows: bool,
+}
+
+fn probe(b: Belief) -> Probe {
+    let process = process::foreground(b.pid, b.group);
+    let own = process::cwd(b.pid).map(|p| p.to_string_lossy().into_owned());
+    // With the local shell at its prompt, the pane is on this machine, in the shell's
+    // directory. An ssh that has ended leaves the remote one behind, and any program can
+    // print one that was never true.
+    let idle = process.is_none() && b.shell;
+    let real = |p: &str| std::fs::canonicalize(p).ok();
+    let correction = match (&b.cwd, &own) {
+        _ if !idle => None,
+        _ if b.remote => b.fallback.or_else(|| own.clone().filter(|_| b.follows)),
+        (Some(cwd), Some(own)) if cfg!(unix) && b.follows => {
+            real(cwd).zip(real(own)).filter(|(a, b)| a != b).map(|_| own.clone())
+        }
+        _ => None,
+    };
+    let dir = correction.clone().or(b.cwd.clone()).or(own.clone().filter(|_| !b.remote)).map(PathBuf::from);
+    let git = dir.and_then(|d| git::info(&d));
+    Probe { process, git, cwd: own.filter(|_| b.cwd.is_none()), correction }
 }
 
 fn hostname() -> String {
@@ -145,10 +184,27 @@ fn program_of(command: &str) -> &str {
     word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
+/// cmd.exe names its window after itself (`Administrator: C:\Windows\system32\cmd.exe`) and
+/// appends ` - command` while one runs. Only the command says something.
+fn without_cmd_name(title: &str) -> &str {
+    let lower = title.to_ascii_lowercase();
+    let Some(at) = lower.find("cmd.exe") else { return title };
+    let ours = at == 0 || lower[..at].ends_with('\\');
+    match &title[at + "cmd.exe".len()..] {
+        "" if ours => "",
+        rest if ours => rest.strip_prefix(" - ").map_or(title, str::trim),
+        _ => title,
+    }
+}
+
 impl TerminalView {
     pub(super) fn set_title(&mut self, t: String) {
         // Our own shell integration puts the command in the title while it runs; only a
         // title chosen by the program itself says something new.
+        let t = match self.shell {
+            ShellKind::Cmd => without_cmd_name(&t).to_string(),
+            _ => t,
+        };
         let running = self.term.running_command();
         let command = running.and_then(|b| b.command.as_deref());
         if running.is_some() && command != Some(t.as_str()) && !t.is_empty() {
@@ -224,27 +280,32 @@ impl TerminalView {
         self.probe_again = false;
         self.probe = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PROBE_DELAY).await;
-            let Ok((pid, group, cwd)) = this.update(cx, |v, _| {
+            let Ok(belief) = this.update(cx, |v, _| {
                 // Anything from here on is news.
                 v.probe_again = false;
-                let cwd = v.term.cwd().filter(|_| v.info.host.is_none()).map(|_| v.info.cwd.clone());
-                (v.pty.process_id(), v.pty.foreground_group(), cwd.flatten())
+                let remote = v.info.host.is_some();
+                Belief {
+                    pid: v.pty.process_id(),
+                    group: v.pty.foreground_group(),
+                    cwd: v.term.cwd().filter(|_| !remote).and(v.info.cwd.clone()),
+                    remote,
+                    fallback: v.local_cwd.clone(),
+                    shell: v.launch.command.is_none() && !matches!(v.shell, ShellKind::Wsl | ShellKind::Other),
+                    follows: matches!(v.shell, ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish),
+                }
             }) else {
                 return;
             };
-            let probe = cx.background_executor().spawn(async move {
-                let process = process::foreground(pid, group);
-                let own =
-                    if cwd.is_none() { process::cwd(pid).map(|p| p.to_string_lossy().into_owned()) } else { None };
-                let dir = cwd.or_else(|| own.clone()).map(PathBuf::from);
-                Probe { process, git: dir.and_then(|d| git::info(&d)), cwd: own }
-            });
-            let probe = probe.await;
+            let probe = cx.background_executor().spawn(async move { probe(belief) }).await;
             let _ = this.update(cx, |v, cx| {
                 v.probe = None;
                 v.process = probe.process;
                 v.git = probe.git;
                 v.probed_cwd = probe.cwd;
+                if let Some(dir) = probe.correction.filter(|_| !v.probe_again) {
+                    v.term.correct_cwd(Some(&dir));
+                    v.local_cwd = Some(dir);
+                }
                 v.refresh_info(cx);
                 if v.probe_again {
                     v.schedule_probe(cx);
@@ -257,6 +318,20 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_exe_does_not_name_tabs_after_itself() {
+        for (title, shown) in [
+            (r"C:\Windows\system32\cmd.exe", ""),
+            (r"Administrator: C:\Windows\system32\cmd.exe - echo  hi", "echo  hi"),
+            (r"C:\WINDOWS\SYSTEM32\CMD.EXE - ping localhost", "ping localhost"),
+            ("cmd.exe", ""),
+            ("my server", "my server"),
+            ("vim notes-on-cmd.exe", "vim notes-on-cmd.exe"),
+        ] {
+            assert_eq!(without_cmd_name(title), shown, "{title}");
+        }
+    }
 
     #[test]
     fn programs_are_found_in_command_lines() {

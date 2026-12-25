@@ -36,7 +36,7 @@ try {
     } else {
         Write-Warning 'Inno Setup 6 not found: no installer'
     }
-    Copy-Item scripts\install.ps1 $files
+    Copy-Item scripts\install.ps1, scripts\install.cmd $files
     Compress-Archive $files "dist\$name.zip" -Force
     Get-ChildItem dist
 } finally { Pop-Location }

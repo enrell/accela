@@ -81,10 +81,17 @@ impl Home {
             })
             .collect();
         let home = self.path("").to_str().unwrap().trim_end_matches(['/', '\\']).to_string();
-        cmd.env =
-            [("HOME", home.as_str()), ("LC_ALL", "C.UTF-8"), ("POWERSHELL_TELEMETRY_OPTOUT", "1"), ("SHELL", program)]
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .to_vec();
+        cmd.env = [
+            ("HOME", home.as_str()),
+            ("LC_ALL", "C.UTF-8"),
+            ("POWERSHELL_TELEMETRY_OPTOUT", "1"),
+            ("SHELL", program),
+            // Ubuntu's /etc/zsh/zshrc runs compinit, which stops to ask a question on machines
+            // with loose permissions (CI runners) and trips over `set -u`.
+            ("skip_global_compinit", "1"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
         if cfg!(windows) {
             cmd.env.push(("USERPROFILE".into(), home));
         }
@@ -1003,9 +1010,12 @@ mod powershell {
     ";
 
     /// Only the marks and the directory: on Windows the console host in between decides when
-    /// and how to pass a title on. Windows PowerShell's .NET leaves quotes unencoded.
+    /// and how to pass a title on. Windows PowerShell's .NET follows an older standard that
+    /// leaves five more characters as they are, which any decoder takes.
     fn marks(got: Vec<String>) -> Vec<String> {
-        got.into_iter().filter(|s| !s.starts_with("2;")).map(|s| s.replace('\'', "%27")).collect()
+        let plain = ["!", "'", "(", ")", "*"];
+        let encoded = |s: String| plain.iter().fold(s, |s, c| s.replace(c, &format!("%{:02X}", c.as_bytes()[0])));
+        got.into_iter().filter(|s| !s.starts_with("2;")).map(encoded).collect()
     }
 
     fn encode_all(s: &str) -> String {

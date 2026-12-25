@@ -290,6 +290,12 @@ fn share(_: &Path) -> Option<(String, String)> {
     None
 }
 
+/// Whether `path` names another machine (`\\\\server\\share`). Merely touching such a path sends the
+/// user's credentials there, so one that comes from a program's output must not be.
+pub(crate) fn is_remote(path: &Path) -> bool {
+    share(path).is_some_and(|s| !is_wsl(&s))
+}
+
 /// The file systems of WSL distributions look like a server, but are this machine.
 fn is_wsl((server, _): &(String, String)) -> bool {
     server == "wsl$" || server == "wsl.localhost"

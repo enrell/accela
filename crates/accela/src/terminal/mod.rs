@@ -26,7 +26,7 @@ use gpui::{
     Window, font, prelude::*, px,
 };
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -98,6 +98,10 @@ pub struct TerminalView {
     git: Option<GitInfo>,
     /// Directory according to the system, for shells that don't report it.
     probed_cwd: Option<String>,
+    /// The last directory on this machine: where the shell is once an ssh has ended.
+    local_cwd: Option<String>,
+    /// Where the last prompt was, so that a visit counts once.
+    visited: Option<String>,
     /// Title set by the running program (not by the shell).
     program_title: Option<String>,
     shell_title: String,
@@ -118,9 +122,52 @@ pub struct TerminalView {
     images: crate::images::ImageCache,
 }
 
-/// Start the program for `launch`. If it can't be started, say why in the terminal and
-/// fall back to a shell that always exists.
-fn start(launch: &mut Launch, config: &Config, cx: &App) -> (Pty, ShellKind, Option<String>) {
+/// A program running in a PTY, with the threads that talk to it.
+pub struct Started {
+    pty: Pty,
+    launch: Launch,
+    shell: ShellKind,
+    /// Why this isn't the program that was asked for.
+    problem: Option<String>,
+    output: async_channel::Receiver<Vec<u8>>,
+    writer: mpsc::Sender<Vec<u8>>,
+}
+
+/// Start the program for `launch` and its reader and writer threads.
+pub fn start(mut launch: Launch, cx: &App) -> io::Result<Started> {
+    let (pty, shell, problem) = start_program(&mut launch, &app::config(cx), cx)?;
+
+    // Reader thread → bounded channel: if the UI falls behind, the PTY applies
+    // backpressure to the program instead of us buffering unboundedly.
+    let mut reader = pty.reader()?;
+    let (tx, output) = async_channel::bounded::<Vec<u8>>(16);
+    std::thread::Builder::new().name("pty-reader".into()).spawn(move || {
+        let mut buf = vec![0u8; 256 * 1024];
+        // `read_batch` drains everything already available: programs that write line by line
+        // would otherwise wake the UI thread for every line.
+        while let Ok((len, eof)) = reader.read_batch(&mut buf) {
+            if (len > 0 && tx.send_blocking(buf[..len].to_vec()).is_err()) || eof {
+                break;
+            }
+        }
+    })?;
+
+    // Writer thread: a big paste into a program that isn't reading must not block the UI.
+    let mut w = pty.writer()?;
+    let (writer, input) = mpsc::channel::<Vec<u8>>();
+    std::thread::Builder::new().name("pty-writer".into()).spawn(move || {
+        for chunk in input {
+            if w.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    })?;
+    Ok(Started { pty, launch, shell, problem, output, writer })
+}
+
+/// If the program can't be started, say why in the terminal and fall back to a shell that
+/// always exists. Fails when not even that one starts (no processes, files or memory left).
+fn start_program(launch: &mut Launch, config: &Config, cx: &App) -> io::Result<(Pty, ShellKind, Option<String>)> {
     let state = app::state(cx);
     let base = |program: &str, args: &[String]| {
         let cmd = args.iter().fold(Command::new(program), |c, a| c.arg(a.clone()));
@@ -153,15 +200,15 @@ fn start(launch: &mut Launch, config: &Config, cx: &App) -> (Pty, ShellKind, Opt
     };
     let (cols, rows) = (80, 24);
     match Pty::spawn(&cmd, cols, rows) {
-        Ok(p) => (p, kind, None),
+        Ok(p) => Ok((p, kind, None)),
         Err(e) => {
             let message = format!("accela: cannot start {}: {e}", cmd.program);
             eprintln!("{message}");
             launch.command = None;
             launch.profile = None;
             let fallback = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
-            let pty = Pty::spawn(&base(fallback, &[]), cols, rows).expect("cannot start any shell");
-            (pty, ShellKind::from_program(fallback), Some(message))
+            let pty = Pty::spawn(&base(fallback, &[]), cols, rows)?;
+            Ok((pty, ShellKind::from_program(fallback), Some(message)))
         }
     }
 }
@@ -182,49 +229,17 @@ fn no_ligatures() -> FontFeatures {
 }
 
 impl TerminalView {
-    pub fn new(mut launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(started: Started, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = app::config(cx);
-        let (pty, shell, problem) = start(&mut launch, &config, cx);
-
-        // Reader thread → bounded channel: if the UI falls behind, the PTY applies
-        // backpressure to the program instead of us buffering unboundedly.
-        let mut reader = pty.reader().expect("pty reader");
-        let (tx, rx) = async_channel::bounded::<Vec<u8>>(16);
-        std::thread::Builder::new()
-            .name("pty-reader".into())
-            .spawn(move || {
-                let mut buf = vec![0u8; 256 * 1024];
-                // `read_batch` drains everything already available: programs that write
-                // line by line would otherwise wake the UI thread for every line.
-                while let Ok((len, eof)) = reader.read_batch(&mut buf) {
-                    if (len > 0 && tx.send_blocking(buf[..len].to_vec()).is_err()) || eof {
-                        break;
-                    }
-                }
-            })
-            .expect("spawn pty reader");
-
-        // Writer thread: a big paste into a program that isn't reading must not block the UI.
-        let mut w = pty.writer().expect("pty writer");
-        let (writer, wrx) = mpsc::channel::<Vec<u8>>();
-        std::thread::Builder::new()
-            .name("pty-writer".into())
-            .spawn(move || {
-                for chunk in wrx {
-                    if w.write_all(&chunk).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("spawn pty writer");
+        let Started { pty, launch, shell, problem, output, writer } = started;
 
         cx.spawn_in(window, async move |this, cx| {
             let mut batch = Vec::with_capacity(64 * 1024);
-            while let Ok(chunk) = rx.recv().await {
+            while let Ok(chunk) = output.recv().await {
                 batch.clear();
                 batch.extend_from_slice(&chunk);
                 while batch.len() < MAX_BATCH {
-                    match rx.try_recv() {
+                    match output.try_recv() {
                         Ok(more) => batch.extend_from_slice(&more),
                         Err(_) => break,
                     }
@@ -281,6 +296,8 @@ impl TerminalView {
             process: None,
             git: None,
             probed_cwd: None,
+            local_cwd: None,
+            visited: None,
             program_title: None,
             shell_title: String::new(),
             probe: None,
@@ -477,9 +494,7 @@ impl TerminalView {
             Event::Bell => cx.emit(TerminalEvent::Bell),
             Event::Cwd(_) => {
                 self.git = None;
-                if let Some(dir) = self.make_info().local_cwd() {
-                    cx.defer(move |cx| app::visit_dir(cx, &dir));
-                }
+                self.local_cwd = self.make_info().local_cwd().or(self.local_cwd.take());
             }
             Event::CommandStarted { .. } => self.program_title = None,
             Event::CommandFinished { id } => {
@@ -489,7 +504,15 @@ impl TerminalView {
                 let elapsed_ms = b.duration_ms().unwrap_or(0);
                 cx.emit(TerminalEvent::CommandDone { command, exit: b.exit, elapsed_ms });
             }
-            Event::Prompt | Event::Progress(_) => {}
+            Event::Prompt => {
+                // A folder counts when somebody works in it, not whenever output names it.
+                let dir = self.make_info().local_cwd();
+                if dir.is_some() && dir != self.visited {
+                    self.visited = dir.clone();
+                    cx.defer(move |cx| app::visit_dir(cx, dir));
+                }
+            }
+            Event::Progress(_) => {}
         }
     }
 

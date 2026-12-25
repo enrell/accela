@@ -375,6 +375,10 @@ impl State {
 
     fn command_end(&mut self, exit: Option<i32>, vscode: bool) {
         let state = self.blocks.list.back().map(|b| b.state);
+        // Left on by a program that died, or printed by a file, this mode would turn pastes at
+        // the next prompt into something the shell doesn't expect. Shells that want it ask
+        // for it again before they read a line.
+        self.modes.bracketed_paste = false;
         // No start was reported. Either nothing ran (Ctrl+C, empty Enter) or this shell never
         // reports it, like cmd.exe. What it did so far tells which.
         let nothing_ran = match exit {

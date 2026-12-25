@@ -83,6 +83,10 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./scripts/windows-smoke.ps1 -Exe target/release/accela.exe -Out smoke
+      - name: Package, install and uninstall
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./scripts/windows-package-test.ps1 target/release/accela.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

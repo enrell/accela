@@ -622,6 +622,12 @@ impl Term {
     pub fn cwd_host(&self) -> Option<&str> {
         self.s.cwd_host.as_deref()
     }
+    /// Correct the directory, when the embedder knows better than what was reported: a program
+    /// (or a machine on the other side of an ssh that has ended) had the last word.
+    pub fn correct_cwd(&mut self, path: Option<&str>) {
+        self.s.cwd = path.map(str::to_string);
+        self.s.cwd_host = None;
+    }
     /// Progress reported by the running program (OSC 9;4).
     pub fn progress(&self) -> Option<Progress> {
         self.s.progress
