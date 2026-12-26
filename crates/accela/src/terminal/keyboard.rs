@@ -236,7 +236,14 @@ impl TerminalView {
     }
 
     pub(super) fn paste(&mut self, text: Option<String>, cx: &mut Context<Self>) {
-        let Some(text) = text.filter(|t| !t.is_empty()) else { return };
+        let Some(text) = text.filter(|t| !t.is_empty()) else {
+            // An image, most likely. Programs that accept one (opencode, Claude Code) take an empty
+            // paste as the cue to look at the clipboard themselves; to the others it is nothing.
+            if self.term.modes().bracketed_paste {
+                self.paste_text("", cx);
+            }
+            return;
+        };
         // A program that knows about pastes keeps the lines together; any other runs them
         // one by one as they arrive.
         let runs = text.contains(['\n', '\r']) && !self.term.modes().bracketed_paste;

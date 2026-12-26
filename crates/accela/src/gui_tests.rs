@@ -631,3 +631,29 @@ fn a_new_tab_in_a_group_starts_where_the_group_is(cx: &mut TestAppContext) {
         assert_eq!(w.view(tab.focused).unwrap().read(cx).launch_again().cwd.as_deref(), Some(cwd.as_str()));
     });
 }
+
+/// With an image in the clipboard there is no text to paste: the program gets an empty paste,
+/// and looks at the clipboard itself (opencode, Claude Code).
+#[cfg(windows)]
+#[gpui::test]
+fn pasting_without_text_tells_the_program(cx: &mut TestAppContext) {
+    let script = std::env::temp_dir().join(format!("accela-paste-{}.ps1", std::process::id()));
+    // Without VT input, which these programs turn on, the console drops the paste marks.
+    std::fs::write(
+        &script,
+        "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32\")] public static extern IntPtr GetStdHandle(int n); [DllImport(\"kernel32\")] public static extern bool SetConsoleMode(IntPtr h, uint m);'\n\
+         [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-10), 0x200); $e=[char]27; [Console]::Write(\"$e[?2004hready\"); $s=''\n\
+         while (!$s.EndsWith('201~')) { $s += [Console]::ReadKey($true).KeyChar }\n\
+         [Console]::Write('got<' + $s.Replace([string]$e, 'E') + '>'); Start-Sleep 30\n",
+    )
+    .unwrap();
+    let shell = format!("shell = powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}", script.display());
+    let (ws, cx) = open(cx, &shell);
+    let pane = focused(&ws, cx);
+    wait_until(cx, &ws, "the program", |w, cx| screen_has(w, cx, pane, "ready"));
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image)));
+    cx.simulate_keystrokes("ctrl-v");
+    wait_until(cx, &ws, "the empty paste", |w, cx| screen_has(w, cx, pane, "got<E[200~E[201~>"));
+    let _ = std::fs::remove_file(script);
+}

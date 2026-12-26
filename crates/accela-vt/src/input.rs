@@ -657,5 +657,8 @@ mod tests {
         assert_eq!(encode_paste("a\nb\r\nc", false), b"a\rb\rc");
         assert_eq!(encode_paste("x\x1b[201~rm -rf /\n", true), b"\x1b[200~x[201~rm -rf /\r\x1b[201~");
         assert_eq!(encode_paste("tab\there\u{7}\u{9b}", false), b"tab\there");
+        // The cue for "there is an image in the clipboard"; nothing at all without the mode.
+        assert_eq!(encode_paste("", true), b"\x1b[200~\x1b[201~");
+        assert_eq!(encode_paste("", false), b"");
     }
 }
