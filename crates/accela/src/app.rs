@@ -93,7 +93,9 @@ impl AppState {
     pub fn default_profile(&self) -> Profile {
         let configured = std::env::var("ACCELA_SHELL").ok().or_else(|| self.config.shell.clone());
         match configured.as_deref().map(split_command).unwrap_or_default().split_first() {
-            Some((program, args)) => custom_profile("", program, args),
+            Some((program, args)) => {
+                self.profile_running(program, args).unwrap_or_else(|| custom_profile("", program, args))
+            }
             None => match self.profiles.first() {
                 Some(p) => p.clone(),
                 None => custom_profile("", &accela_pty::Command::default_shell().program, &[]),
@@ -111,6 +113,18 @@ impl AppState {
         own.chain(self.profiles.iter().cloned()).collect()
     }
 
+    /// The profile that runs this command, a bare program name standing for its path.
+    pub fn profile_running(&self, program: &str, args: &[String]) -> Option<Profile> {
+        let stem = |p: &str| {
+            let name = p.rsplit(['/', '\\']).next().unwrap_or(p).to_ascii_lowercase();
+            name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
+        };
+        let bare = !program.contains(['/', '\\']);
+        self.all_profiles().into_iter().find(|p| {
+            p.args == args && (p.program.eq_ignore_ascii_case(program) || bare && stem(&p.program) == stem(program))
+        })
+    }
+
     pub fn profile(&self, id: &str) -> Option<Profile> {
         self.all_profiles().into_iter().find(|p| p.id == id)
     }
@@ -126,6 +140,15 @@ fn custom_profile(name: &str, program: &str, args: &[String]) -> Profile {
         args: args.to_vec(),
         kind: ShellKind::from_program(program),
     }
+}
+
+/// The words of a command as one line that [`split_command`] reads back.
+pub fn join_command(program: &str, args: &[String]) -> String {
+    let quote = |w: &str| {
+        let q = if w.contains('"') { '\'' } else { '"' };
+        if w.is_empty() || w.contains([' ', '\t', '"', '\'']) { format!("{q}{w}{q}") } else { w.to_string() }
+    };
+    std::iter::once(program).chain(args.iter().map(String::as_str)).map(quote).collect::<Vec<_>>().join(" ")
 }
 
 /// Split a command written in the config into words. Quotes group; backslashes are plain
@@ -363,6 +386,18 @@ mod tests {
         assert_eq!(split("sh -c 'echo \"hi\"  there' ''"), "sh|-c|echo \"hi\"  there|");
         assert_eq!(split(""), "");
         assert_eq!(split("un'closed quote"), "unclosed quote");
+    }
+
+    #[test]
+    fn a_configured_command_is_recognised_as_a_profile() {
+        let mut s = AppState::new(Config::default(), vec![]);
+        let args = ["-d".to_string(), "My Linux".to_string()];
+        s.profiles = Arc::new(vec![custom_profile("My Linux (WSL)", r"C:\Windows\System32\wsl.exe", &args)]);
+        assert_eq!(s.profile_running("wsl", &args).unwrap().name, "My Linux (WSL)");
+        assert!(s.profile_running("wsl.exe", &[]).is_none());
+        assert!(s.profile_running(r"D:\wsl.exe", &args).is_none());
+        let line = join_command(&s.profiles[0].program, &args);
+        assert_eq!(split_command(&line)[1..], args);
     }
 
     #[test]

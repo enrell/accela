@@ -10,6 +10,8 @@ accela-pty = { path = "../accela-pty" }
 accela-sys = { path = "../accela-sys" }
 gpui = { version = "0.2.2", default-features = false, features = ["wayland", "x11", "font-kit"] }
 async-channel = "2"
+# The version gpui uses: the handle of the window to hide.
+raw-window-handle = "0.6"
 # Already in the build through gpui; used to decode inline images (kitty/sixel).
 image = { version = "0.25", default-features = false, features = ["png"] }
 smallvec = "1"

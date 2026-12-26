@@ -18,6 +18,7 @@ mod keymap;
 mod menu;
 mod palette;
 mod panes;
+mod resume;
 mod session;
 mod settings;
 mod sidebar;
@@ -342,6 +343,15 @@ fn forward(args: &[String]) -> bool {
 /// Open what another launch of accela asked for.
 fn open_request(msg: ipc::Message, cx: &mut App) {
     let Ok(Cli::Run(mut o)) = parse_args(msg.args) else { return };
+    // Windows that were closed but kept running come back first.
+    let mut returned = false;
+    for w in cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()) {
+        returned |= w.update(cx, |ws, window, _| ws.show(window)).unwrap_or(false);
+    }
+    // Just opening accela again is not asking for another tab.
+    if returned && o.launch == Launch::default() && o.mode.is_none() && o.profile.is_none() {
+        return cx.activate(true);
+    }
     o.launch.cwd = match &o.launch.cwd {
         Some(d) => Some(resolve_dir(d, msg.cwd.as_deref())),
         None => msg.cwd.filter(|d| !meaningless(Path::new(d))).or_else(home),

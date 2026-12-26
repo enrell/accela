@@ -12,3 +12,5 @@ pub mod paths;
 pub mod process;
 pub mod profiles;
 pub mod watch;
+#[cfg(windows)]
+pub mod window;

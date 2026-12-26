@@ -52,6 +52,8 @@ pub struct Config {
     pub sticky_command: bool,
 
     pub restore_session: bool,
+    pub keep_running: bool,
+    pub resume_programs: bool,
     pub launch: LaunchMode,
     pub confirm_close: bool,
     pub confirm_paste: bool,
@@ -98,6 +100,8 @@ impl Default for Config {
             command_marks: true,
             sticky_command: true,
             restore_session: true,
+            keep_running: false,
+            resume_programs: false,
             launch: LaunchMode::Tab,
             confirm_close: true,
             confirm_paste: true,
@@ -238,12 +242,17 @@ impl Section {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     Bool,
-    Number { min: f32, max: f32, step: f32 },
+    Number {
+        min: f32,
+        max: f32,
+        step: f32,
+    },
     Choice(&'static [&'static str]),
     Theme,
     Font,
     Color,
-    Text,
+    /// A command line, picked from the shells of this machine or typed.
+    Shell,
 }
 
 pub struct Setting {
@@ -276,7 +285,7 @@ impl Setting {
             Kind::Choice(names) => format!("value ({})", names.join(", ")),
             Kind::Theme => "theme".into(),
             Kind::Color => "color".into(),
-            Kind::Font | Kind::Text => "value".into(),
+            Kind::Font | Kind::Shell => "value".into(),
         }
     }
 }
@@ -426,8 +435,8 @@ pub static SETTINGS: &[Setting] = &[
         Terminal,
         "shell",
         "Shell",
-        "Command for new tabs; empty picks your login shell",
-        Kind::Text,
+        "What new tabs run",
+        Kind::Shell,
         |c| c.shell.clone().unwrap_or_default(),
         |c, v| {
             c.shell = Some(v).filter(|v| !v.is_empty()).map(str::to_string);
@@ -450,6 +459,18 @@ pub static SETTINGS: &[Setting] = &[
     boolean!(Terminal, command_marks, "Command marks", "Mark each prompt with its result and duration"),
     boolean!(Terminal, sticky_command, "Sticky command", "Keep the command visible while scrolling its output"),
     boolean!(Behavior, restore_session, "Restore session", "Reopen the tabs and splits of last time"),
+    boolean!(
+        Behavior,
+        keep_running,
+        "Keep running when closed",
+        "Closing hides the window (Linux: minimizes it) and programs go on. Open accela again to return; Quit ends it"
+    ),
+    boolean!(
+        Behavior,
+        resume_programs,
+        "Resume programs",
+        "After quitting, start agents (opencode, claude, codex) and editors again. Needs shell integration"
+    ),
     pick!(
         Behavior,
         launch,

@@ -9,6 +9,7 @@ use crate::skin::Skin;
 use crate::text_field::{Changed, TextField};
 use crate::themes;
 use crate::ui;
+use crate::workspace::shell_icon;
 use gpui::{
     AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
     ScrollHandle, SharedString, Stateful, Subscription, Window, deferred, div, prelude::*, px,
@@ -67,6 +68,8 @@ pub struct SettingsView {
     open: Option<&'static str>,
     /// The action waiting for its new shortcut.
     recording: Option<Action>,
+    /// Typing a shell command instead of picking one.
+    custom_shell: bool,
     filter: Entity<TextField>,
     fonts: Vec<String>,
     _filter_changed: Subscription,
@@ -109,6 +112,7 @@ impl SettingsView {
             fields: HashMap::new(),
             open: None,
             recording: None,
+            custom_shell: false,
             filter,
             fonts,
             _filter_changed: filter_changed,
@@ -299,6 +303,108 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// The shells of this machine, each with its icon, or a command typed by hand.
+    fn shell_list(
+        &mut self,
+        s: &'static Setting,
+        value: &str,
+        skin: &Skin,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = app::state(cx);
+        let mut choices: Vec<(&'static str, SharedString, Option<String>)> =
+            vec![("zap", "Automatic".into(), Some(String::new()))];
+        for p in state.all_profiles() {
+            let line = app::join_command(&p.program, &p.args);
+            choices.push((shell_icon(&p), p.name.into(), Some(line)));
+        }
+        let words = app::split_command(value);
+        let current = match words.split_first() {
+            None => Some(("zap", SharedString::from("Automatic"))),
+            Some((program, args)) => state.profile_running(program, args).map(|p| (shell_icon(&p), p.name.into())),
+        };
+        let custom = self.custom_shell || current.is_none();
+        let current = current.filter(|_| !custom).unwrap_or(("pencil", "Custom command".into()));
+        choices.push(("pencil", "Custom command…".into(), None));
+
+        let (hover, open) = (skin.hover, self.open == Some(s.key));
+        let list = open.then(|| {
+            let rows = choices.into_iter().enumerate().map(|(i, (icon, name, line))| {
+                let picked = name == current.1;
+                div()
+                    .id(i)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(ui::icon(icon, 14.0, skin.muted))
+                    .child(div().flex_1().truncate().child(name))
+                    .when(picked, |d| d.child(ui::icon("check", 13.0, skin.accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open = None;
+                        this.custom_shell = line.is_none();
+                        if let Some(line) = &line {
+                            this.fields.remove(s.key);
+                            this.save(s.key, line.clone(), cx);
+                        }
+                        cx.notify();
+                    }))
+            });
+            deferred(
+                div()
+                    .id("choices")
+                    .absolute()
+                    .top(px(32.0))
+                    .right_0()
+                    .w(px(300.0))
+                    .max_h(px(300.0))
+                    .overflow_y_scroll()
+                    .p(px(4.0))
+                    .rounded(px(9.0))
+                    .bg(skin.raised)
+                    .border_1()
+                    .border_color(skin.border_strong)
+                    .shadow(skin.shadow())
+                    .occlude()
+                    .children(rows)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.open = None;
+                        cx.notify();
+                    })),
+            )
+            .with_priority(4)
+        });
+        let button = div()
+            .relative()
+            .flex_none()
+            .child(
+                boxed(skin)
+                    .id(s.key)
+                    .w(px(230.0))
+                    .px(px(10.0))
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(ui::icon(current.0, 14.0, skin.muted))
+                    .child(div().flex_1().truncate().child(current.1.clone()))
+                    .child(ui::icon("chevron-down", 12.0, skin.muted))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open = if this.open == Some(s.key) { None } else { Some(s.key) };
+                        cx.notify();
+                    })),
+            )
+            .children(list);
+        let field = custom.then(|| self.text(s, value, window, cx));
+        div().flex().flex_col().flex_none().items_end().gap(px(6.0)).child(button).children(field).into_any_element()
+    }
+
     /// A text field that saves when it's left or Enter is pressed.
     fn text(&mut self, s: &'static Setting, value: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if !self.fields.contains_key(s.key) {
@@ -368,7 +474,8 @@ impl SettingsView {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::OpenThemes)))
                     .into_any_element()
             }
-            Kind::Color | Kind::Text => self.text(s, &value, window, cx).into_any_element(),
+            Kind::Color => self.text(s, &value, window, cx).into_any_element(),
+            Kind::Shell => self.shell_list(s, &value, &skin, window, cx),
         };
         row(&skin)
             .group("setting")

@@ -1,5 +1,6 @@
 //! What is remembered between runs: windows, tabs, groups, splits, directories. Never
-//! what was on the screen or typed.
+//! what was on the screen or typed, except, with `resume_programs`, the command line of a
+//! program [`crate::resume`] knows how to start again.
 
 use crate::panes::{Axis, Node};
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,9 @@ pub struct PaneState {
     pub cwd: Option<String>,
     /// Shell profile id; `None` is the default shell.
     pub profile: Option<String>,
+    /// Typed at the first prompt to bring back what was running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -171,7 +175,7 @@ mod tests {
     use super::*;
 
     fn pane(cwd: &str) -> Layout {
-        Layout::Pane(PaneState { cwd: Some(cwd.into()), profile: None })
+        Layout::Pane(PaneState { cwd: Some(cwd.into()), profile: None, resume: None })
     }
 
     fn tab(layout: Layout) -> TabState {

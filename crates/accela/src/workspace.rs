@@ -6,7 +6,7 @@
 
 use crate::app;
 use crate::bindings::{ACTIONS, Action, Level};
-use crate::config::{Config, Decorations, SidebarMode, ThemeSpec};
+use crate::config::{Config, Decorations, LaunchMode, SidebarMode, ThemeSpec};
 use crate::menu::Menu;
 use crate::palette::{Choice, Item, Palette, PaletteEvent};
 use crate::panes::{Axis, Dir, Node};
@@ -137,6 +137,8 @@ pub struct Workspace {
     /// Opened to run one command: not part of the session.
     transient: bool,
     closing: bool,
+    /// Closed by the user but kept running, see `keep_running`.
+    hidden: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -190,6 +192,7 @@ impl Workspace {
             warned: Vec::new(),
             transient: matches!(&start, Start::Fresh(l) if l.command.is_some()),
             closing: false,
+            hidden: false,
             _subscriptions: subscriptions,
         };
         match start {
@@ -940,10 +943,44 @@ impl Workspace {
         self.guard_close(vec![id], "pane", window, cx, then);
     }
 
+    /// Whether closing should only put the window away. Only the accela that answers later
+    /// launches can be brought back.
+    fn stays_running(&self, cx: &App) -> bool {
+        let state = app::state(cx);
+        state.config.keep_running && state.config.launch != LaunchMode::Process && state.persist && !self.transient
+    }
+
+    fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden = true;
+        app::save_session_soon(cx);
+        set_visible(window, false);
+    }
+
+    /// Bring back a window that was closed. False if it wasn't.
+    pub fn show(&mut self, window: &mut Window) -> bool {
+        let was = std::mem::take(&mut self.hidden);
+        if was {
+            set_visible(window, true);
+            window.activate_window();
+        }
+        was
+    }
+
+    /// End accela and everything running in it.
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panes = self.panes.keys().copied().collect();
+        let then: Handler = Box::new(|_, _, cx| cx.defer(|cx| cx.quit()));
+        self.guard_close(panes, "window", window, cx, then);
+    }
+
     /// The window manager asked to close the window. Returns whether it may.
     fn confirm_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.closing {
             return true;
+        }
+        if self.stays_running(cx) {
+            self.hide(window, cx);
+            return false;
         }
         let panes = self.panes.keys().copied().collect();
         let then: Handler = Box::new(|this, window, cx| {
@@ -1084,6 +1121,7 @@ impl Workspace {
                 self.choose_sidebar(next, cx);
             }
             Action::Fullscreen => window.toggle_fullscreen(),
+            Action::Quit => self.quit(window, cx),
             _ => {
                 let list = self.tabs.list();
                 if let Some(id) = action.tab_index().and_then(|i| list.get(i.min(list.len() - 1))).map(|t| t.id) {
@@ -1264,7 +1302,11 @@ impl Workspace {
         match n {
             Node::Leaf(p) => {
                 let profile = p.profile.as_deref().and_then(|id| app::state(cx).profile(id));
-                self.spawn(Launch { profile, cwd: p.cwd.clone(), command: None }, window, cx).map(Node::Leaf)
+                let id = self.spawn(Launch { profile, cwd: p.cwd.clone(), command: None }, window, cx)?;
+                if let (Some(command), Some(view)) = (&p.resume, self.view(id)) {
+                    view.clone().update(cx, |v, _| v.resume_with(command));
+                }
+                Some(Node::Leaf(id))
             }
             Node::Split { axis, ratio, a, b } => {
                 match (self.spawn_layout(a, window, cx), self.spawn_layout(b, window, cx)) {
@@ -1289,6 +1331,24 @@ impl Workspace {
         let Some(tab) = self.tabs.get(id) else { return Status::Idle };
         let statuses = tab.root.leaves().into_iter().filter_map(|p| self.info(p, cx)).map(|i| i.status);
         statuses.max_by_key(|s| matches!(s, Status::Running)).unwrap_or(Status::Idle)
+    }
+}
+
+/// Hide or show the whole window. Elsewhere than Windows gpui can't hide one, so it is
+/// minimized, and activating it brings it back.
+fn set_visible(window: &mut Window, visible: bool) {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(h) = handle.as_raw()
+        {
+            accela_sys::window::set_visible(h.hwnd.get(), visible);
+        }
+    }
+    #[cfg(not(windows))]
+    if !visible {
+        window.minimize_window();
     }
 }
 
