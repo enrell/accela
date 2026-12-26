@@ -91,6 +91,7 @@ actions! {
         ToggleSidebar "toggle_sidebar" "Collapse or expand the sidebar" "panel-left" "ctrl+shift+b";
         HideSidebar "hide_sidebar" "Hide or show the sidebar" "panel-left-close" "ctrl+shift+alt+b";
         Fullscreen "fullscreen" "Full screen" "maximize" "f11";
+        Quit "quit" "Quit accela and stop its programs" "x" "";
     }
     Terminal {
         Copy "copy" "Copy" "copy" "ctrl+shift+c" "ctrl+insert";

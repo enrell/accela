@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accela"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "accela-pty",
  "accela-sys",
@@ -13,6 +13,7 @@ dependencies = [
  "embed-resource",
  "gpui",
  "image",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "smallvec",
@@ -21,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "accela-e2e"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "accela-pty",
  "accela-vt",
@@ -29,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "accela-pty"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -37,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "accela-sys"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "accela-pty",
  "libc",
@@ -47,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "accela-vt"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "unicode-width",
 ]

@@ -117,6 +117,8 @@ pub struct TerminalView {
     mouse: mouse::Mouse,
     marked_text: Option<String>,
     broadcast: bool,
+    /// Waiting for the first prompt: what the restored pane was running.
+    resume: Option<String>,
 
     cursor_on: bool,
     blink_epoch: u64,
@@ -317,6 +319,7 @@ impl TerminalView {
             mouse: Default::default(),
             marked_text: None,
             broadcast: false,
+            resume: None,
             cursor_on: true,
             blink_epoch: 0,
             blink_task: None,
@@ -367,7 +370,29 @@ impl TerminalView {
     }
 
     pub fn state(&self) -> PaneState {
-        PaneState { cwd: self.info.local_cwd(), profile: self.launch.profile.as_ref().map(|p: &Profile| p.id.clone()) }
+        PaneState {
+            cwd: self.info.local_cwd(),
+            profile: self.launch.profile.as_ref().map(|p: &Profile| p.id.clone()),
+            resume: self.resumable(),
+        }
+    }
+
+    /// What would have to be typed to get back the program running here.
+    fn resumable(&self) -> Option<String> {
+        if !self.config.resume_programs || self.info.host.is_some() {
+            return None;
+        }
+        // Closed again before the shell was ready: still to be done.
+        let running = || crate::resume::command(self.term.running_command()?.command.as_deref()?);
+        self.resume.clone().or_else(running)
+    }
+
+    /// Type `command` once the shell shows its prompt. Without shell integration it never
+    /// does, and nothing is typed.
+    pub fn resume_with(&mut self, command: &str) {
+        if self.config.resume_programs {
+            self.resume = crate::resume::command(command);
+        }
     }
 
     /// Names of the programs that closing this pane would stop.
@@ -514,6 +539,10 @@ impl TerminalView {
                 cx.emit(TerminalEvent::CommandDone { command, exit: b.exit, elapsed_ms });
             }
             Event::Prompt => {
+                if let Some(mut command) = self.resume.take() {
+                    command.push('\r');
+                    self.write(command.into_bytes());
+                }
                 // A folder counts when somebody works in it, not whenever output names it.
                 let dir = self.make_info().local_cwd();
                 if dir.is_some() && dir != self.visited {

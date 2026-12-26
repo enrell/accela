@@ -33,6 +33,10 @@ command marked with how it went.
   and dark mode if you want. Settings have a screen, and the file it edits stays yours.
 - **It picks up where you left off.** Tabs, groups, splits and folders come back. Running
   `accela` again adds a tab to the window you already have.
+- **Agents that outlive the window.** With `keep_running`, closing only hides the window: open
+  accela again and everything is as you left it, still running. With `resume_programs`, after a
+  real quit or a reboot, `opencode`, `claude`, `codex` and editors are started again (shell
+  integration required).
 - **Light.** 0 wakeups per second when idle, one small binary, nothing in the background, no
   account, no telemetry, no network.
 - **Compatible.** The whole `xterm-256color` terminfo entry, checked capability by capability,
