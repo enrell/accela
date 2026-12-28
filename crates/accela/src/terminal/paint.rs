@@ -10,7 +10,7 @@ use crate::config::BUILTIN_SYMBOLS as SYMBOLS;
 use crate::frame::{self, CursorKind, Frame, FrameOptions};
 use crate::skin::{Skin, color};
 use accela_vt::Underline;
-use accela_vt::graphics::Placement;
+use accela_vt::graphics::{Crop, Placeholders, Placement};
 use gpui::{
     App, Bounds, ContentMask, Context, CursorStyle, ElementInputHandler, ExternalPaths, Font, FontStyle, FontWeight,
     Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, SharedString, StrikethroughStyle, TextRun,
@@ -18,10 +18,59 @@ use gpui::{
 };
 use std::sync::Arc;
 
+/// An image, or part of one, somewhere on the grid. Pixels are relative to its corner.
+struct Picture {
+    texture: Arc<gpui::RenderImage>,
+    z: i32,
+    /// What can be seen.
+    visible: Bounds<Pixels>,
+    /// Where the whole image would be.
+    whole: Bounds<Pixels>,
+}
+
+impl Picture {
+    fn placed(row: i64, p: &Placement, texture: Arc<gpui::RenderImage>, image: (u32, u32), cell: (f32, f32)) -> Self {
+        let (width, height) = p.size(cell);
+        let x = cell.0 * p.col as f32 + p.offset.0 as f32;
+        let y = cell.1 * row as f32 + p.offset.1 as f32;
+        let Crop { x: left, y: top, width: cw, height: ch } = p.crop;
+        let (sx, sy) = (width / cw as f32, height / ch as f32);
+        Self {
+            texture,
+            z: p.z,
+            visible: rect(x, y, width, height),
+            whole: rect(x - left as f32 * sx, y - top as f32 * sy, image.0 as f32 * sx, image.1 as f32 * sy),
+        }
+    }
+
+    /// The image fits in the cells its placeholders number, centered and not distorted.
+    fn placeholders(p: &Placeholders, texture: Arc<gpui::RenderImage>, image: (u32, u32), cell: (f32, f32)) -> Self {
+        let (x, y) = (cell.0 * p.col as f32, cell.1 * p.row as f32);
+        let (box_w, box_h) = (cell.0 * p.image.cols as f32, cell.1 * p.image.rows as f32);
+        let scale = (box_w / image.0 as f32).min(box_h / image.1 as f32);
+        let (width, height) = (image.0 as f32 * scale, image.1 as f32 * scale);
+        let left = x - cell.0 * p.image_col as f32 + (box_w - width) / 2.0;
+        let top = y - cell.1 * p.image_row as f32 + (box_h - height) / 2.0;
+        Self {
+            texture,
+            z: p.image.z,
+            visible: rect(x, y, cell.0 * p.width as f32, cell.1),
+            whole: rect(left, top, width, height),
+        }
+    }
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+/// Images below this go under the background of the cells too (kitty semantics).
+const UNDER_BACKGROUNDS: i32 = i32::MIN / 2;
+
 /// Everything paint needs, computed in prepaint.
 struct PaintData {
     frame: Frame,
-    images: Vec<(i64, Placement, Arc<gpui::RenderImage>)>,
+    images: Vec<Picture>,
     metrics: Metrics,
     marked: Option<String>,
     scrollbar: Option<(Bounds<Pixels>, Hsla)>,
@@ -132,13 +181,25 @@ impl TerminalView {
         let frame = frame::build(&self.term, &opts);
 
         let placements = self.term.visible_placements();
-        let mut images = Vec::with_capacity(placements.len());
+        let placeholders = self.term.visible_placeholders();
+        let mut images = Vec::with_capacity(placements.len() + placeholders.len());
         let mut dropped = Vec::new();
+        let cell = (f32::from(m.cell_w), f32::from(m.cell_h));
+        let mut texture = |id: u32| {
+            let img = self.term.image(id)?;
+            Some((self.images.get(img, &mut dropped)?, (img.width, img.height)))
+        };
         for (row, p) in &placements {
-            if let Some(tex) = self.term.image(p.image_id).and_then(|img| self.images.get(img, &mut dropped)) {
-                images.push((*row, *p, tex));
+            if let Some((tex, size)) = texture(p.image_id) {
+                images.push(Picture::placed(*row, p, tex, size, cell));
             }
         }
+        for p in &placeholders {
+            if let Some((tex, size)) = texture(p.image.image_id) {
+                images.push(Picture::placeholders(p, tex, size, cell));
+            }
+        }
+        images.sort_by_key(|p| p.z);
         let term = &self.term;
         dropped.extend(self.images.retain(|id| term.image(id).is_some()));
         for tex in dropped {
@@ -188,28 +249,23 @@ impl TerminalView {
         let (cw, ch) = (m.cell_w, m.cell_h);
         let font_size = px(m.font_size);
         let at = |row: usize, col: usize| point(origin.x + cw * col as f32, origin.y + ch * row as f32);
+        let paint_images = |from: i32, to: i32, window: &mut Window| {
+            for p in images.iter().filter(|p| (from..=to).contains(&p.z)) {
+                let seen = Bounds::new(origin + p.visible.origin, p.visible.size).intersect(&bounds);
+                window.with_content_mask(Some(ContentMask { bounds: seen }), |window| {
+                    let whole = Bounds::new(origin + p.whole.origin, p.whole.size);
+                    let _ = window.paint_image(whole, gpui::Corners::default(), p.texture.clone(), 0, false);
+                });
+            }
+        };
+        paint_images(i32::MIN, UNDER_BACKGROUNDS - 1, window);
         for (r, row) in frame.rows.iter().enumerate() {
             for bg in &row.backgrounds {
                 window.paint_quad(fill(Bounds::new(at(r, bg.col), size(cw * bg.width as f32, ch)), color(bg.color)));
             }
         }
-        // Images: z < 0 sit under the text, the rest above it (kitty semantics).
-        let paint_images = |below: bool, window: &mut Window| {
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                for (row, p, tex) in images.iter().filter(|(_, p, _)| (p.z < 0) == below) {
-                    let o = point(origin.x + cw * p.col as f32, origin.y + ch * (*row as f32));
-                    let natural = tex.size(0);
-                    let (nw, nh) = (natural.width.0 as f32, natural.height.0 as f32);
-                    let (bw, bh) = (f32::from(cw) * p.cols as f32, f32::from(ch) * p.rows as f32);
-                    // Auto-sized placements keep their pixel size; explicit c/r stretch to the box.
-                    let fits = (nw / f32::from(cw)).ceil() as usize == p.cols
-                        && (nh / f32::from(ch)).ceil() as usize == p.rows;
-                    let sz = if fits { size(px(nw), px(nh)) } else { size(px(bw), px(bh)) };
-                    let _ = window.paint_image(Bounds::new(o, sz), gpui::Corners::default(), tex.clone(), 0, false);
-                }
-            });
-        };
-        paint_images(true, window);
+        // z < 0 sits under the text, the rest above it.
+        paint_images(UNDER_BACKGROUNDS, -1, window);
         for (r, row) in frame.rows.iter().enumerate() {
             for seg in &row.segments {
                 let runs: Vec<TextRun> = seg.runs.iter().map(|(len, st)| text_run(*len, st, base)).collect();
@@ -233,7 +289,7 @@ impl TerminalView {
                 window.paint_quad(fill(Bounds::new(at(r, o.col), size(cw * o.width as f32, px(1.0))), color(o.color)));
             }
         }
-        paint_images(false, window);
+        paint_images(0, i32::MAX, window);
         Self::paint_cursor(data, bounds, base, window, cx);
         Self::paint_marks(data, bounds, base, window, cx);
         Self::paint_hints(data, bounds, base, window, cx);

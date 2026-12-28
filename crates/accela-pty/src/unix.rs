@@ -8,7 +8,7 @@
 //! - Everything that allocates happens before `fork`; the child only performs
 //!   async-signal-safe calls.
 
-use crate::{Command, TERM_ENV};
+use crate::{Command, HINT_ENV, TERM_ENV};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -301,6 +301,11 @@ fn build_env(cmd: &Command) -> Vec<(Vec<u8>, Vec<u8>)> {
         .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
         .filter(|(k, _)| !cmd.env_remove.iter().any(|r| r.as_bytes() == k.as_slice()))
         .collect();
+    for (k, v) in HINT_ENV {
+        if !env.iter().any(|(ek, _)| ek.as_slice() == k.as_bytes()) {
+            env.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
+        }
+    }
     let mut set = |k: &str, v: &str| {
         env.retain(|(ek, _)| ek.as_slice() != k.as_bytes());
         env.push((k.as_bytes().to_vec(), v.as_bytes().to_vec()));

@@ -496,6 +496,11 @@ impl Row {
             if cell.attrs.has(flags::WIDE_SPACER) {
                 continue;
             }
+            if cell.c == crate::graphics::PLACEHOLDER {
+                // Part of a picture, not text.
+                out.push(' ');
+                continue;
+            }
             out.push(cell.c);
             if cell.attrs.has(flags::COMBINING)
                 && let Some(s) = self.combining_at(col)

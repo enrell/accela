@@ -58,6 +58,10 @@ const TERM_ENV: [(&str, &str); 4] = [
     ("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION")),
 ];
 
+/// What some programs need to hear to use what accela can do, unless the user says otherwise.
+/// Claude Code asks whether there are images, but only believes the terminals it knows.
+const HINT_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "1")];
+
 /// What to run inside the PTY.
 #[derive(Clone, Debug)]
 pub struct Command {

@@ -37,6 +37,9 @@ command marked with how it went.
   accela again and everything is as you left it, still running. With `resume_programs`, after a
   real quit or a reboot, `opencode`, `claude`, `codex` and editors are started again (shell
   integration required).
+- **Pictures.** opencode and Claude Code show images in the terminal. Over `ssh`, pasting or
+  dropping a picture copies it to the other machine and pastes its path there, so an agent on a
+  server can take it ([details](#pictures)).
 - **Light.** 0 wakeups per second when idle, one small binary, nothing in the background, no
   account, no telemetry, no network.
 - **Compatible.** The whole `xterm-256color` terminfo entry, checked capability by capability,
@@ -170,6 +173,33 @@ changing them. It adds no processes and well under a millisecond to a prompt. `s
 = false` turns it off. Shells that already announce their prompts (Nushell, fish 4, or your own
 setup with OSC 133) are left alone. Over SSH, use the shell's own support for OSC 133.
 
+## Pictures
+
+**Showing them.** Programs that ask whether the terminal has kitty graphics get a yes.
+
+- **opencode** keeps previews off until told otherwise, in `~/.config/opencode/cli.json` of the
+  machine it runs on:
+
+  ```json
+  { "prompt": { "image_preview": true }, "session": { "image_preview": true } }
+  ```
+
+- **Claude Code** shows thumbnails in fullscreen mode (`/tui fullscreen`), but only in terminals
+  it knows by name. accela sets `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` for what it starts, unless
+  you set it yourself. Environment variables don't cross an `ssh`: export it on the server too. An
+  old tmux, or one with `allow-passthrough` off, can't show them; set it to `0` there.
+
+**Sending them over ssh.** A program on a server can't see your clipboard. When the pane is
+running `ssh` and what's in the clipboard is a picture, or a picture file, accela copies it to a
+new file under `/tmp` over there and pastes the path, which opencode and Claude Code turn into an
+attachment. Dropping files does the same.
+
+- It opens a second connection with the options of the first and never asks for anything, so it
+  needs a key, an agent or a shared connection (`ControlPath`). If it can't get in, it says why.
+- The other machine needs `sh`, `mktemp` and `cat`. The files are left for the system to clean up.
+- Pictures up to 20 MB. From an `ssh` inside another `ssh`, they reach the first machine only.
+  An `ssh` started inside WSL can't be seen from Windows.
+
 ## Compatibility
 
 accela announces `TERM=xterm-256color`, `COLORTERM=truecolor` and `TERM_PROGRAM=accela`, and
@@ -188,7 +218,7 @@ keypad in application mode) and the 26 line-drawing characters (`acsc`), with no
 | Modern modes | bracketed paste (2004), **synchronized output** (2026, with a timeout), focus events (1004), light/dark theme reports (996 / 2031), in-band resize (2048) |
 | Queries | DA1/DA2/DA3, XTVERSION, DSR/CPR, DECRQM, DECRQSS, XTGETTCAP, XTWINOPS 14/16/18, XTSMGRAPHICS, colours via OSC 4/10/11/12 (answers with the terminator the question used) |
 | OSC | title (0/2) and title stack (22/23), cwd (7, 9;9), hyperlinks (8), notifications (9 / 777), progress (9;4), clipboard (52, write only), shell integration (133, and VS Code's 633), resets 104/110/111/112 |
-| Images | **kitty graphics** (RGB/RGBA/PNG, chunked transfer, `a=t/T/p/q/d`, z-index, `C=1`, anchored to the text through scrolling and reflow) and **sixel** (raster attributes, RGB and HLS colours) |
+| Images | **kitty graphics**, which is also what Ghostty and WezTerm speak (RGB/RGBA/PNG, zlib, chunked transfer, image numbers, `a=t/T/p/q/d` with every kind of deletion, feature queries, cropping, scaling, offsets, z-index, `C=1`, **Unicode placeholders**, anchored to the text through scrolling, scroll regions and reflow; no animations, relative placements or reading of local files) and **sixel** (raster attributes, RGB and HLS colours) |
 | Cursor | block/bar/underline, blinking (DECSCUSR), hollow outline when unfocused |
 
 Tested end to end with bash/readline, fish, vim, neovim, less, htop, btop, nano, Python
@@ -237,6 +267,8 @@ Nothing a program writes to the screen can become a command or leak data.
 - **Memory limits** on everything a program controls: screen size, title, stacks, hyperlinks,
   DCS/APC strings, images (64 MiB each, 256 MiB in total, oldest evicted first), sixel (about
   4K) and repeat counts. `cat /dev/urandom` does not take the terminal down.
+- **Pictures go to another machine only when you paste or drop them** in a pane whose foreground
+  program is `ssh`, and only to where that `ssh` went, in a directory only you can read.
 - **Titles and notifications** have control characters removed and a bounded length.
   `notify-send` is called without a shell.
 - **PTY.** Every fd is `O_CLOEXEC` and the child closes everything above 2 before `exec`; the
@@ -352,7 +384,8 @@ timeout, so the suite is deterministic.
 | Protocols and security | `accela-vt/tests/protocols.rs` | exact replies to queries, and refusal of what is dangerous |
 | Command blocks | `accela-vt/tests/blocks.rs` | blocks stay right through redraws, resizes, `clear`, Ctrl+C and nested shells |
 | Reflow | `accela-vt/tests/reflow.rs` | resizing loses no text, cursor position, wide or combining characters, or marks |
-| Images | `accela-vt/tests/graphics.rs` | placement, scrolling, reflow, clearing and limits |
+| Images | `accela-vt/tests/graphics.rs` | placement, placeholders, scrolling, reflow, clearing and limits |
+| Pictures over ssh | `gui_tests.rs` with `ACCELA_TEST_SSH="ssh user@host"` | pasting one against a real server; skipped without it |
 | Fuzz | `accela-vt/tests/fuzz.rs` | random streams (fixed seed, reproducible) plus every byte after every parser state, checking structural invariants at each step |
 | PTY | `accela-pty/tests/pty.rs` | real processes: output, status, signals, size, environment, fd leaks, signal mask, Ctrl+C, cleanup |
 | PTY on both systems | `accela-pty/tests/contract.rs`, `windows.rs` | the same promises on Unix and ConPTY; batch-file injection, handle leaks, lost output |

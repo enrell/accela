@@ -144,7 +144,7 @@ impl TerminalView {
                     self.selection = None;
                     cx.notify();
                 } else {
-                    self.paste(app::read_clipboard(cx), cx);
+                    self.paste_clipboard(cx);
                 }
             }
             Button::Right => {

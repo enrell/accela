@@ -12,7 +12,7 @@ use windows::Win32::{
             RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
     },
     UI::Shell::{DragQueryFileW, HDROP},
 };
@@ -262,6 +262,14 @@ where
             });
         }
     }
+    // accela patch: Print Screen and many programs only leave a bitmap.
+    if unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32).is_ok() }
+        && let Some(entry) = read_bitmap_from_clipboard()
+    {
+        return Some(ClipboardItem {
+            entries: vec![entry],
+        });
+    }
     // log the formats that we don't support yet.
     {
         clipboard_format = 0;
@@ -343,6 +351,51 @@ fn read_image_for_type(format_number: u32, format: ImageFormat) -> Option<Clipbo
         (bytes, id)
     })?;
     Some(ClipboardEntry::Image(Image { format, bytes, id }))
+}
+
+// accela patch: see `with_best_match_format`.
+fn read_bitmap_from_clipboard() -> Option<ClipboardEntry> {
+    let bytes = with_clipboard_data(CF_DIB.0 as u32, |data_ptr, size| {
+        if data_ptr.is_null() {
+            return None;
+        }
+        bitmap_file(unsafe { std::slice::from_raw_parts(data_ptr as *const u8, size) })
+    })??;
+    let id = hash(&bytes);
+    Some(ClipboardEntry::Image(Image {
+        format: ImageFormat::Bmp,
+        bytes,
+        id,
+    }))
+}
+
+/// A `.bmp` file from what CF_DIB holds, which is one without its first header.
+fn bitmap_file(dib: &[u8]) -> Option<Vec<u8>> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
+    let header = u32_at(0)?;
+    if header < 40 {
+        return None;
+    }
+    let bits = u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?);
+    let (compression, used) = (u32_at(16)?, u32_at(32)?);
+    let colors = match (used, bits) {
+        (0, 1..=8) => 1u32 << bits,
+        (n, _) => n.min(256),
+    };
+    // Three masks follow the oldest header for BI_BITFIELDS; later headers include them.
+    let masks = if compression == 3 && header == 40 { 12 } else { 0 };
+    let pixels = 14u32.checked_add(header)?.checked_add(masks + colors * 4)?;
+    let size = u32::try_from(dib.len()).ok()?.checked_add(14)?;
+    if pixels >= size {
+        return None;
+    }
+    let mut file = Vec::with_capacity(size as usize);
+    file.extend_from_slice(b"BM");
+    file.extend_from_slice(&size.to_le_bytes());
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(&pixels.to_le_bytes());
+    file.extend_from_slice(dib);
+    Some(file)
 }
 
 fn read_files_from_clipboard() -> Option<ClipboardEntry> {

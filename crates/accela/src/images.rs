@@ -83,6 +83,7 @@ mod tests {
         let mut c = ImageCache::default();
         let mut img = Image {
             id: 1,
+            number: 0,
             width: 1,
             height: 1,
             format: ImageFormat::Rgb,

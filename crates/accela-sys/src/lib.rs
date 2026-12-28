@@ -11,6 +11,7 @@ pub mod notify;
 pub mod paths;
 pub mod process;
 pub mod profiles;
+pub mod ssh;
 pub mod watch;
 #[cfg(windows)]
 pub mod window;

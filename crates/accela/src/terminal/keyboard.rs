@@ -22,7 +22,7 @@ pub enum Input {
 }
 
 /// Quote a path dropped on the terminal for the shell that's running.
-fn quote_path(path: &Path, shell: ShellKind) -> String {
+pub(super) fn quote_path(path: &Path, shell: ShellKind) -> String {
     let p = path.to_string_lossy();
     match shell {
         // PowerShell takes much for syntax, and typographic quotes for quotes.
@@ -161,7 +161,7 @@ impl TerminalView {
                 self.selection = None;
                 cx.notify();
             }
-            Action::Paste => self.paste(app::read_clipboard(cx), cx),
+            Action::Paste => self.paste_clipboard(cx),
             Action::PastePrimary => self.paste(app::read_primary(cx), cx),
             Action::SelectAll => self.select_all(cx),
             Action::CopyOutput => self.copy_last_output(cx),
@@ -259,6 +259,9 @@ impl TerminalView {
     }
 
     pub(super) fn drop_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        if self.send_image_files(paths, cx) {
+            return;
+        }
         let quoted: Vec<String> = paths.iter().map(|p| quote_path(p, self.shell)).collect();
         self.paste(Some(quoted.join(" ") + " "), cx);
     }

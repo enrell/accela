@@ -5,7 +5,7 @@
 
 use crate::cell::{Attrs, Cell, Color, Mark, Row, Underline, flags};
 use crate::color::{Rgb, Theme, parse_spec};
-use crate::graphics::{Graphics, Image, Placement, Sixel};
+use crate::graphics::{self, Crop, Graphics, Image, PLACEHOLDER, Placeholders, Placement, Scale, Sixel};
 use crate::parser::{Params, Parser, Perform};
 use crate::util::{base64_decode, percent_decode, sanitize_text};
 use blocks::Blocks;
@@ -698,8 +698,76 @@ impl Term {
             .map(|p| (p.line as i64 - top, *p))
             .filter(|(r, p)| *r < rows && r + p.rows as i64 > 0)
             .collect();
-        v.sort_by_key(|(_, p)| p.z);
+        v.sort_by_key(|(_, p)| (p.z, p.image_id));
         v
+    }
+
+    /// The images drawn with placeholder characters in the viewport.
+    pub fn visible_placeholders(&self) -> Vec<Placeholders> {
+        /// The placeholder in the cell to the left.
+        struct Left {
+            col: usize,
+            colors: (Color, Option<Color>),
+            image_row: u32,
+            image_col: u32,
+            /// The high byte of the image's id.
+            high: u32,
+        }
+        let mut out: Vec<Placeholders> = Vec::new();
+        if self.s.graphics.virtuals.is_empty() {
+            return out;
+        }
+        let number = |c: Color| match c {
+            Color::Default => 0,
+            Color::Indexed(i) => i as u32,
+            Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        };
+        for r in 0..self.s.rows {
+            let row = self.visible_row(r);
+            let mut left: Option<Left> = None;
+            for (col, cell) in row.cells[..row.dirty_end()].iter().enumerate() {
+                if cell.c != PLACEHOLDER {
+                    continue;
+                }
+                let mut said = [None; 3];
+                let marks = if cell.attrs.has(flags::COMBINING) { row.combining_at(col) } else { None };
+                for (slot, c) in said.iter_mut().zip(marks.unwrap_or("").chars()) {
+                    *slot = graphics::diacritic_value(c);
+                }
+                let colors = (cell.attrs.fg, self.ext(cell.attrs.ext).underline_color);
+                // What it doesn't say continues what the cell to its left shows.
+                let next = left.filter(|l| {
+                    l.col + 1 == col
+                        && l.colors == colors
+                        && said[0].is_none_or(|v| v == l.image_row)
+                        && said[1].is_none_or(|v| v == l.image_col + 1)
+                });
+                let next = next.as_ref();
+                let image_row = said[0].or(next.map(|l| l.image_row)).unwrap_or(0);
+                let image_col = said[1].or(next.map(|l| l.image_col + 1)).unwrap_or(0);
+                let high = said[2].or(next.map(|l| l.high)).unwrap_or(0) & 0xff;
+                left = Some(Left { col, colors, image_row, image_col, high });
+                let id = high << 24 | number(colors.0);
+                let Some(image) = self.s.graphics.find_virtual(id, colors.1.map_or(0, number)) else { continue };
+                let (image_row, image_col) = (image_row as usize, image_col as usize);
+                if image_row >= image.rows || image_col >= image.cols {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(p)
+                        if p.row == r
+                            && p.col + p.width == col
+                            && p.image == *image
+                            && p.image_row == image_row
+                            && p.image_col + p.width == image_col =>
+                    {
+                        p.width += 1
+                    }
+                    _ => out.push(Placeholders { row: r, col, width: 1, image_row, image_col, image: *image }),
+                }
+            }
+        }
+        out
     }
 
     pub fn hyperlink_at(&self, view_row: usize, col: usize) -> Option<&Hyperlink> {
@@ -1008,6 +1076,13 @@ impl State {
         let n = n.min(bot - top + 1);
         let full = top == 0 && bot == self.rows - 1;
         let blank = self.blank();
+        if !to_history {
+            self.shift_images(top, bot, n, true);
+        } else if !full && !self.graphics.placements.is_empty() {
+            // What is below the region stays put while every line id moves on.
+            let below = self.top_line() + bot as u64 + 1;
+            self.graphics.shift(false, below, u64::MAX >> 1, n as i64, self.cell_px);
+        }
         for _ in 0..n {
             let mut old = if full {
                 self.screen.pop_front().expect("screen has rows")
@@ -1045,6 +1120,7 @@ impl State {
         let bot = self.scroll_bottom;
         let n = n.min(bot - top + 1);
         let blank = self.blank();
+        self.shift_images(top, bot, n, false);
         for _ in 0..n {
             let mut row = self.screen.remove(bot).expect("row in range");
             row.reset(self.cols, blank);
@@ -1258,25 +1334,30 @@ impl State {
 
     // ---- screens ----
 
+    /// Stable line id of the first row of the screen.
+    fn top_line(&self) -> u64 {
+        self.evicted + self.scrollback.len() as u64
+    }
+
+    /// Images on screen rows `top..=bot` follow their text `n` rows up or down.
+    fn shift_images(&mut self, top: usize, bot: usize, n: usize, up: bool) {
+        if !self.graphics.placements.is_empty() {
+            let first = self.top_line();
+            let by = if up { -(n as i64) } else { n as i64 };
+            self.graphics.shift(self.modes.alt_screen, first + top as u64, first + bot as u64 + 1, by, self.cell_px);
+        }
+    }
+
     /// Anchor an image at the cursor; unless `no_move`, leave the cursor after it.
-    fn place_image(&mut self, id: u32, pid: u32, cols: usize, rows: usize, z: i32, no_move: bool) {
-        let line = self.evicted + (self.scrollback.len() + self.cursor.row) as u64;
-        let p = Placement {
-            image_id: id,
-            placement_id: pid,
-            line,
-            col: self.cursor.col,
-            cols,
-            rows,
-            z,
-            alt_screen: self.modes.alt_screen,
-        };
+    fn place_image(&mut self, mut p: Placement, no_move: bool) {
+        p.line = self.top_line() + self.cursor.row as u64;
+        p.col = self.cursor.col;
         self.graphics.place(p);
         if !no_move {
-            for _ in 1..rows {
+            for _ in 1..p.rows {
                 self.linefeed();
             }
-            self.cursor.col = (p.col + cols).min(self.cols - 1);
+            self.cursor.col = (p.col + p.cols).min(self.cols - 1);
             self.cursor.pending_wrap = false;
         }
     }
@@ -2751,11 +2832,24 @@ impl Perform for State {
         if let Some(sx) = self.sixel.take() {
             self.dcs = None;
             if let Some((w, h, rgba)) = sx.finish() {
-                let id = self.graphics.insert(0, w, h, crate::graphics::ImageFormat::Rgba, rgba);
+                let id = self.graphics.insert(0, w, h, graphics::ImageFormat::Rgba, rgba);
                 let (cw, ch) = (self.cell_px.0.max(1) as u32, self.cell_px.1.max(1) as u32);
                 let (cols, rows) = (w.div_ceil(cw) as usize, h.div_ceil(ch) as usize);
                 let start_col = self.cursor.col;
-                self.place_image(id, 0, cols, rows, 0, true);
+                let place = Placement {
+                    image_id: id,
+                    placement_id: 0,
+                    line: 0,
+                    col: 0,
+                    cols,
+                    rows,
+                    z: 0,
+                    alt_screen: self.modes.alt_screen,
+                    crop: Crop { x: 0, y: 0, width: w, height: h },
+                    scale: Scale::Natural,
+                    offset: (0, 0),
+                };
+                self.place_image(place, true);
                 // Sixel scrolling mode: continue on the line below the image.
                 for _ in 0..rows {
                     self.linefeed();
@@ -2785,12 +2879,19 @@ impl Perform for State {
         if self.apc_overflow || buf.first() != Some(&b'G') {
             return;
         }
-        let out = self.graphics.kitty(&buf[1..], self.cell_px, self.modes.alt_screen);
+        let screen = graphics::Screen {
+            top: self.top_line(),
+            rows: self.rows,
+            cursor: (self.cursor.row, self.cursor.col),
+            alt: self.modes.alt_screen,
+            cell: self.cell_px,
+        };
+        let out = self.graphics.kitty(&buf[1..], &screen);
         if let Some(reply) = out.reply {
             self.output.extend_from_slice(&reply);
         }
-        if let Some((id, pid, cols, rows, z, no_move)) = out.place {
-            self.place_image(id, pid, cols, rows, z, no_move);
+        if let Some(place) = out.place {
+            self.place_image(place, out.no_cursor_move);
         }
         self.apc = buf;
         self.apc.clear();

@@ -43,6 +43,10 @@ after a pause is drawn at once; the ones that follow keep the pace of the displa
 - Input methods: finished text comes before the start of the next word, canceled compositions
   disappear, the emoji panel works.
 
+## Clipboard
+
+- Windows: a bitmap is read as an image when there is nothing better (Print Screen).
+
 ## Title bars
 
 - Window control areas are tested at the position the system asks about, the topmost one wins

@@ -165,7 +165,7 @@ fn environment_of_the_program() {
     for expected in [
         "[TERM=xterm-256color]",
         "[term_program=accela]",
-        "[WSLENV=HOME/p:TERM:COLORTERM:TERM_PROGRAM:TERM_PROGRAM_VERSION]",
+        "[WSLENV=HOME/p:TERM:COLORTERM:TERM_PROGRAM:TERM_PROGRAM_VERSION:CLAUDE_CODE_FORCE_TERMINAL_IMAGES]",
         "[ACCELA_TEST_EXTRA=日本]",
         "[WINDIR unset]",
         "[SystemRoot=",

@@ -50,6 +50,7 @@ dependencies = [
 name = "accela-vt"
 version = "0.3.0"
 dependencies = [
+ "miniz_oxide 0.8.9",
  "unicode-width",
 ]
 

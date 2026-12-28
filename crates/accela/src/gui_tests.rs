@@ -632,6 +632,25 @@ fn a_new_tab_in_a_group_starts_where_the_group_is(cx: &mut TestAppContext) {
     });
 }
 
+/// Against a real server: `ACCELA_TEST_SSH="ssh -i key user@host" cargo test pasting_over_ssh`.
+/// The picture ends up in a file over there, and its path is what gets pasted. The login shell
+/// there has to take pastes, as bash, zsh and fish do.
+#[gpui::test]
+fn pasting_over_ssh_sends_the_picture(cx: &mut TestAppContext) {
+    let Ok(ssh) = std::env::var("ACCELA_TEST_SSH") else { return eprintln!("skipping: no ACCELA_TEST_SSH") };
+    let (ws, cx) = open(cx, &format!("shell = {ssh}"));
+    let pane = focused(&ws, cx);
+    let mut bmp = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(3, 2).write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Bmp, bmp.into_inner());
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image)));
+    wait_until(cx, &ws, "the shell over there", |w, cx| w.view(pane).unwrap().read(cx).on_ssh());
+    cx.simulate_keystrokes("ctrl-v");
+    wait_until(cx, &ws, "the path", |w, cx| {
+        screen_has(w, cx, pane, "/accela-") && screen_has(w, cx, pane, "/image.png")
+    });
+}
+
 /// With an image in the clipboard there is no text to paste: the program gets an empty paste,
 /// and looks at the clipboard itself (opencode, Claude Code).
 #[cfg(windows)]

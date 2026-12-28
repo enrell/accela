@@ -8,6 +8,7 @@ mod info;
 mod keyboard;
 mod mouse;
 mod paint;
+mod send_image;
 
 pub use info::{PaneInfo, Status};
 pub use keyboard::Input;

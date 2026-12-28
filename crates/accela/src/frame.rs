@@ -252,7 +252,12 @@ pub fn build(term: &Term, opts: &FrameOptions) -> Frame {
             }
 
             let mut text = String::new();
-            if crate::boxdraw::is_builtin(cell.c) {
+            let picture = cell.c == accela_vt::graphics::PLACEHOLDER;
+            // The colors of these say which image goes here (drawn elsewhere).
+            let style = if picture { Style { underline: Underline::None, strike: false, ..style } } else { style };
+            if picture {
+                text.push(' ');
+            } else if crate::boxdraw::is_builtin(cell.c) {
                 rf.glyphs.push((col, cell.c, fg));
                 text.push(' ');
             } else if is_symbol(cell.c) {
@@ -263,6 +268,7 @@ pub fn build(term: &Term, opts: &FrameOptions) -> Frame {
                 text.push(if cell.c == '\0' { ' ' } else { cell.c });
             }
             if cell.attrs.has(flags::COMBINING)
+                && !picture
                 && let Some(z) = row.combining_at(col)
             {
                 text.push_str(z);

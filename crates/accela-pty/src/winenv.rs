@@ -5,7 +5,7 @@
 //! that `cmd.exe` relies on. Strings stay UTF-16 so that whatever the parent has, valid
 //! Unicode or not, reaches the child untouched.
 
-use crate::{Command, TERM_ENV};
+use crate::{Command, HINT_ENV, TERM_ENV};
 use std::cmp::Ordering;
 
 /// Lists the variables WSL carries over from the Windows side: `NAME[/flags]:NAME...`.
@@ -48,6 +48,11 @@ impl Env {
         let mut env = Self { vars: parent.into_iter().filter(|(k, v)| is_storable(k, v)).collect() };
         for name in &cmd.env_remove {
             env.remove(&utf16(name));
+        }
+        for (name, value) in HINT_ENV {
+            if env.get(name).is_none() {
+                env.set(name, value);
+            }
         }
         let own = cmd.env.iter().map(|(k, v)| (k.as_str(), v.as_str()));
         for (name, value) in TERM_ENV.into_iter().chain(own) {
@@ -99,7 +104,7 @@ impl Env {
 /// is running. Entries the user already has keep their flags.
 fn with_terminal_variables(wslenv: String) -> String {
     let mut list = wslenv.trim_end_matches(':').to_string();
-    for (name, _) in TERM_ENV {
+    for (name, _) in TERM_ENV.into_iter().chain(HINT_ENV) {
         if !wslenv.split(':').any(|entry| entry.split('/').next() == Some(name)) {
             if !list.is_empty() {
                 list.push(':');
@@ -164,7 +169,8 @@ mod tests {
             [("b", "2"), ("=C:", r"C:\x"), ("A_", "u"), ("a", "1"), ("AB", "ab"), ("=::", r"::\"), ("Path", "p")];
         let all = entries(env(&parent, &cmd()));
         let names: Vec<&str> = all.iter().map(|e| &e[..e[1..].find('=').unwrap() + 1]).collect();
-        let head = ["=::", "=C:", "a", "AB", "A_", "b", "COLORTERM", "Path", "TERM"];
+        let head =
+            ["=::", "=C:", "a", "AB", "A_", "b", "CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "COLORTERM", "Path", "TERM"];
         assert_eq!(names[..head.len()], head);
         assert!(all.contains(&r"=C:=C:\x".to_string()));
     }
@@ -205,13 +211,20 @@ mod tests {
     }
 
     #[test]
+    fn hints_give_way_to_the_user() {
+        let hint = |parent: &[(&str, &str)]| env(parent, &cmd()).get("CLAUDE_CODE_FORCE_TERMINAL_IMAGES");
+        assert_eq!(hint(&[]).as_deref(), Some("1"));
+        assert_eq!(hint(&[("CLAUDE_CODE_FORCE_TERMINAL_IMAGES", "0")]).as_deref(), Some("0"));
+    }
+
+    #[test]
     fn wslenv_is_extended_once() {
-        const ALL: &str = "TERM:COLORTERM:TERM_PROGRAM:TERM_PROGRAM_VERSION";
+        const ALL: &str = "TERM:COLORTERM:TERM_PROGRAM:TERM_PROGRAM_VERSION:CLAUDE_CODE_FORCE_TERMINAL_IMAGES";
         let get = |v: &str| env(&[("WSLENV", v)], &cmd()).get("WSLENV").unwrap();
         assert_eq!(env(&[], &cmd()).get("WSLENV").as_deref(), Some(ALL));
         assert_eq!(get(ALL), ALL);
         assert_eq!(get("GOPATH/l:"), format!("GOPATH/l:{ALL}"));
-        assert_eq!(get("TERM/u:X"), "TERM/u:X:COLORTERM:TERM_PROGRAM:TERM_PROGRAM_VERSION");
+        assert_eq!(get("TERM/u:X"), format!("TERM/u:X{}", &ALL[4..]));
         let own = env(&[("WSLENV", "PARENT")], &cmd().env("WSLENV", "MINE/p"));
         assert_eq!(own.get("WSLENV"), Some(format!("MINE/p:{ALL}")));
     }
