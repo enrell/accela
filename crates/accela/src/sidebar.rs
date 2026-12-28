@@ -227,7 +227,7 @@ impl Workspace {
         bar.pl(px(16.0))
             .pr(px(8.0))
             .gap(px(2.0))
-            .child(ui::icon("logo", 16.0, skin.accent))
+            .child(ui::logo(20.0))
             .child(div().flex_1().pl(px(7.0)).font_weight(FontWeight::SEMIBOLD).child("accela"))
             .child(find)
             .child(toggle)

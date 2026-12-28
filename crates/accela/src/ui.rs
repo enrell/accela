@@ -12,6 +12,12 @@ pub fn icon(name: impl Into<SharedString>, size: f32, color: Hsla) -> Svg {
     svg().path(name).flex_none().size(px(size)).text_color(color)
 }
 
+/// The program's own icon.
+pub fn logo(size: f32) -> gpui::Img {
+    let source = move |window: &mut Window, _: &mut App| Some(Ok(crate::assets::logo(size * window.scale_factor())));
+    gpui::img(source).flex_none().size(px(size))
+}
+
 /// A square button with just an icon.
 pub fn icon_button(id: impl Into<ElementId>, name: &'static str, skin: &Skin) -> Stateful<Div> {
     let (hover, selected) = (skin.hover, skin.selected);

@@ -580,7 +580,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(14.0))
             .child(
-                div().flex().items_center().gap(px(12.0)).child(ui::icon("logo", 34.0, skin.accent)).child(
+                div().flex().items_center().gap(px(12.0)).child(ui::logo(40.0)).child(
                     div()
                         .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child("accela"))
                         .child(div().text_color(skin.muted).child(format!("Version {}", env!("CARGO_PKG_VERSION")))),
