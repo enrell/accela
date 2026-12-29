@@ -651,28 +651,49 @@ fn pasting_over_ssh_sends_the_picture(cx: &mut TestAppContext) {
     });
 }
 
-/// With an image in the clipboard there is no text to paste: the program gets an empty paste,
-/// and looks at the clipboard itself (opencode, Claude Code).
+/// What a program called `name` reads when an image is pasted into it.
 #[cfg(windows)]
-#[gpui::test]
-fn pasting_without_text_tells_the_program(cx: &mut TestAppContext) {
-    let script = std::env::temp_dir().join(format!("accela-paste-{}.ps1", std::process::id()));
+fn paste_an_image_into(cx: &mut TestAppContext, name: &str, expected: &str) {
+    let dir = std::env::temp_dir().join(format!("accela-paste-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The program is known by the name of its file.
+    let program = dir.join(format!("{name}.exe"));
+    let system = std::env::var("SystemRoot").unwrap();
+    std::fs::copy(format!(r"{system}\System32\WindowsPowerShell\v1.0\powershell.exe"), &program).unwrap();
+    let script = dir.join("read.ps1");
     // Without VT input, which these programs turn on, the console drops the paste marks.
     std::fs::write(
         &script,
         "Add-Type -Name K -Namespace W -MemberDefinition '[DllImport(\"kernel32\")] public static extern IntPtr GetStdHandle(int n); [DllImport(\"kernel32\")] public static extern bool SetConsoleMode(IntPtr h, uint m);'\n\
          [void][W.K]::SetConsoleMode([W.K]::GetStdHandle(-10), 0x200); $e=[char]27; [Console]::Write(\"$e[?2004hready\"); $s=''\n\
-         while (!$s.EndsWith('201~')) { $s += [Console]::ReadKey($true).KeyChar }\n\
+         while (!$s.EndsWith('201~') -and !$s.EndsWith('v')) { $s += [Console]::ReadKey($true).KeyChar }\n\
          [Console]::Write('got<' + $s.Replace([string]$e, 'E') + '>'); Start-Sleep 30\n",
     )
     .unwrap();
-    let shell = format!("shell = powershell.exe -NoProfile -ExecutionPolicy Bypass -File {}", script.display());
+    let shell = format!("shell = {} -NoProfile -ExecutionPolicy Bypass -File {}", program.display(), script.display());
     let (ws, cx) = open(cx, &shell);
     let pane = focused(&ws, cx);
     wait_until(cx, &ws, "the program", |w, cx| screen_has(w, cx, pane, "ready"));
+    wait_until(cx, &ws, "its name", |w, cx| w.view(pane).unwrap().read(cx).program() == Some(name));
     let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
     cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image)));
     cx.simulate_keystrokes("ctrl-v");
-    wait_until(cx, &ws, "the empty paste", |w, cx| screen_has(w, cx, pane, "got<E[200~E[201~>"));
-    let _ = std::fs::remove_file(script);
+    wait_until(cx, &ws, "the cue", |w, cx| screen_has(w, cx, pane, expected));
+    // The program may still be holding its own file.
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// With an image in the clipboard there is no text to paste: the program gets an empty paste,
+/// and looks at the clipboard itself (opencode).
+#[cfg(windows)]
+#[gpui::test]
+fn pasting_without_text_tells_the_program(cx: &mut TestAppContext) {
+    paste_an_image_into(cx, "agent", "got<E[200~E[201~>");
+}
+
+/// Claude Code ignores an empty paste on Windows, where its key for an image is Alt+V.
+#[cfg(windows)]
+#[gpui::test]
+fn pasting_an_image_into_claude_code_presses_its_key(cx: &mut TestAppContext) {
+    paste_an_image_into(cx, "claude", "got<Ev>");
 }

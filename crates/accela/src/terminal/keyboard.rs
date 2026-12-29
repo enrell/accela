@@ -61,6 +61,14 @@ pub(super) fn quote_path(path: &Path, shell: ShellKind) -> String {
     }
 }
 
+/// Alt+V, pressed and let go.
+fn alt_v(modes: &InputModes) -> Vec<u8> {
+    let mods = Mods { alt: true, ..Mods::NONE };
+    let key = |action| encode_key(&KeyEvent { key: Key::Char('v'), mods, text: None, action }, modes);
+    let release = modes.wants_release().then(|| key(KeyAction::Release)).flatten();
+    [key(KeyAction::Press), release].into_iter().flatten().flatten().collect()
+}
+
 impl TerminalView {
     pub(super) fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
@@ -119,6 +127,7 @@ impl TerminalView {
                 encode_key(&KeyEvent { key: *key, mods: *mods, text: text.as_deref(), action: *action }, &modes)
             }
             Input::Text(t) => Some(encode_text(t, &modes)),
+            Input::Paste(t) if t.is_empty() && self.takes_pictures_with_alt_v() => Some(alt_v(&modes)),
             Input::Paste(t) => Some(encode_paste(t, self.term.modes().bracketed_paste)),
         };
         let Some(bytes) = bytes.filter(|b| !b.is_empty()) else { return false };
@@ -237,8 +246,9 @@ impl TerminalView {
 
     pub(super) fn paste(&mut self, text: Option<String>, cx: &mut Context<Self>) {
         let Some(text) = text.filter(|t| !t.is_empty()) else {
-            // An image, most likely. Programs that accept one (opencode, Claude Code) take an empty
-            // paste as the cue to look at the clipboard themselves; to the others it is nothing.
+            // An image, most likely. Programs that accept one (opencode) take an empty paste as
+            // the cue to look at the clipboard themselves; to the others it is nothing. Claude
+            // Code has a key for it on Windows, see `apply_input`.
             if self.term.modes().bracketed_paste {
                 self.paste_text("", cx);
             }
@@ -252,6 +262,13 @@ impl TerminalView {
         } else {
             self.paste_text(&text, cx);
         }
+    }
+
+    /// Claude Code on Windows does nothing with an empty paste: it looks at the clipboard when
+    /// told to with Alt+V. Installed with npm, it goes by the name of its package.
+    fn takes_pictures_with_alt_v(&self) -> bool {
+        let is_claude = |name: &str| ["claude", "claude-code"].iter().any(|c| name.eq_ignore_ascii_case(c));
+        cfg!(windows) && self.process.as_ref().is_some_and(|p| is_claude(&p.name))
     }
 
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
