@@ -411,6 +411,11 @@ impl TerminalView {
         self.term.screen_text()
     }
 
+    #[cfg(all(test, windows))]
+    pub fn program(&self) -> Option<&str> {
+        self.process.as_ref().map(|p| p.name.as_str())
+    }
+
     #[cfg(test)]
     pub fn background(&self) -> accela_vt::Rgb {
         self.term.background()
