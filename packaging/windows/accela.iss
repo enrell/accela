@@ -62,8 +62,40 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Run]
 Filename: "{app}\accela.exe"; Description: "{cm:LaunchProgram,accela}"; Flags: nowait postinstall skipifsilent
+; "Restart to update": the silent run opens accela again.
+Filename: "{app}\accela.exe"; WorkingDir: "{%USERPROFILE}"; Flags: nowait; Check: Relaunch
 
 [Code]
+function OpenProcess(Access: DWORD; Inherit: BOOL; Id: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+// accela updating itself passes its process id: wait for it to end before replacing it.
+function InitializeSetup: Boolean;
+var
+  Id: Integer;
+  Process: THandle;
+begin
+  Result := True;
+  Id := StrToIntDef(ExpandConstant('{param:WAITPID|0}'), 0);
+  if Id = 0 then
+    exit;
+  Process := OpenProcess($00100000, False, Id);
+  if Process <> 0 then
+  begin
+    WaitForSingleObject(Process, 30000);
+    CloseHandle(Process);
+  end;
+end;
+
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
 function UserPath: string;
 begin
   if not RegQueryStringValue(HKCU, 'Environment', 'Path', Result) then

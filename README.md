@@ -40,8 +40,8 @@ command marked with how it went.
 - **Pictures.** opencode and Claude Code show images in the terminal. Over `ssh`, pasting or
   dropping a picture copies it to the other machine and pastes its path there, so an agent on a
   server can take it ([details](#pictures)).
-- **Light.** 0 wakeups per second when idle, one small binary, nothing in the background, no
-  account, no telemetry, no network.
+- **Light.** 0 wakeups per second when idle, one small binary, no account, no telemetry. The only
+  network use of its own is looking for new releases, which you can [turn off](#updates).
 - **Compatible.** The whole `xterm-256color` terminfo entry, checked capability by capability,
   plus kitty keyboard and graphics, sixel, synchronized output and hyperlinks.
 - **Careful.** Nothing a program prints can turn into a command or leak your data.
@@ -173,6 +173,21 @@ changing them. It adds no processes and well under a millisecond to a prompt. `s
 = false` turns it off. Shells that already announce their prompts (Nushell, fish 4, or your own
 setup with OSC 133) are left alone. Over SSH, use the shell's own support for OSC 133.
 
+## Tray and updates
+
+On Windows accela has an icon by the clock: a click brings the window back, a right click offers
+updates and Quit. With `keep_running = true`, closing the window leaves accela there with its
+programs running. `tray = false` takes the icon away.
+
+### Updates
+
+accela asks GitHub for the latest release shortly after starting and every six hours. A copy
+installed by the Windows installer downloads it, checks its SHA-256 against the one GitHub
+publishes, and installs it silently when you quit, so nothing running is interrupted. **Restart to
+update** (tray menu or command palette) does it at once. Other copies (the zip, Linux packages,
+your own builds) are only told that a new version is out. `auto_update = false` stops the checks
+and the installing; **Check for updates** still works when you ask.
+
 ## Pictures
 
 **Showing them.** Programs that ask whether the terminal has kitty graphics get a yes.
@@ -188,6 +203,10 @@ setup with OSC 133) are left alone. Over SSH, use the shell's own support for OS
   it knows by name. accela sets `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1` for what it starts, unless
   you set it yourself. Environment variables don't cross an `ssh`: export it on the server too. An
   old tmux, or one with `allow-passthrough` off, can't show them; set it to `0` there.
+
+**Pasting them.** With a picture in the clipboard (a screenshot, say), Ctrl+V on Windows tells
+opencode and Claude Code to take it from there. From inside WSL the program can't be seen, and
+gets an empty paste.
 
 **Sending them over ssh.** A program on a server can't see your clipboard. When the pane is
 running `ssh` and what's in the clipboard is a picture, or a picture file, accela copies it to a

@@ -12,6 +12,9 @@ pub mod paths;
 pub mod process;
 pub mod profiles;
 pub mod ssh;
+#[cfg(windows)]
+pub mod tray;
+pub mod update;
 pub mod watch;
 #[cfg(windows)]
 pub mod window;

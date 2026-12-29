@@ -27,7 +27,9 @@ mod tabs;
 mod terminal;
 mod text_field;
 mod themes;
+mod tray;
 mod ui;
+mod updater;
 mod workspace;
 
 use accela_sys::profiles::Profile;
@@ -340,14 +342,31 @@ fn forward(args: &[String]) -> bool {
     }
 }
 
-/// Open what another launch of accela asked for.
-fn open_request(msg: ipc::Message, cx: &mut App) {
-    let Ok(Cli::Run(mut o)) = parse_args(msg.args) else { return };
-    // Windows that were closed but kept running come back first.
+/// Show the windows that were closed but kept running. True if there was one.
+fn bring_back(cx: &mut App) -> bool {
     let mut returned = false;
     for w in cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()) {
         returned |= w.update(cx, |ws, window, _| ws.show(window)).unwrap_or(false);
     }
+    returned
+}
+
+/// Put accela in front of the user: its windows, hidden or not.
+#[cfg(windows)]
+pub fn show_windows(cx: &mut App) {
+    if !bring_back(cx) {
+        for w in cx.windows() {
+            let _ = w.update(cx, |_, window, _| window.activate_window());
+        }
+    }
+    cx.activate(true);
+}
+
+/// Open what another launch of accela asked for.
+fn open_request(msg: ipc::Message, cx: &mut App) {
+    let Ok(Cli::Run(mut o)) = parse_args(msg.args) else { return };
+    // Windows that were closed but kept running come back first.
+    let returned = bring_back(cx);
     // Just opening accela again is not asking for another tab.
     if returned && o.launch == Launch::default() && o.mode.is_none() && o.profile.is_none() {
         return cx.activate(true);
@@ -438,6 +457,8 @@ fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
     .detach();
     cx.on_app_quit(|cx| {
         app::save_session_now(cx);
+        tray::remove(cx);
+        updater::on_quit(cx);
         async {}
     })
     .detach();
@@ -461,6 +482,8 @@ fn run(o: Options, config: Config, warnings: Vec<String>, cx: &mut App) {
     }
     cx.activate(true);
     watch_config(cx);
+    tray::init(cx);
+    updater::start(cx);
 }
 
 /// Where the first tab starts: the directory accela was run from, unless a launcher or

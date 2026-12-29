@@ -966,8 +966,30 @@ impl Workspace {
         was
     }
 
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Quit, have the downloaded version installed and open it. Without one, look for it.
+    pub(crate) fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::updater::ready_version(cx).is_none() {
+            return crate::updater::check(true, cx);
+        }
+        if crate::updater::blocked() {
+            return self.toast("info", "Close the other accela windows' processes first, then update", cx);
+        }
+        let panes = self.panes.keys().copied().collect();
+        let then: Handler = Box::new(|_, _, cx| {
+            cx.defer(|cx| {
+                crate::updater::relaunch_after_quit(cx);
+                cx.quit();
+            })
+        });
+        self.guard_close(panes, "window", window, cx, then);
+    }
+
     /// End accela and everything running in it.
-    fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panes = self.panes.keys().copied().collect();
         let then: Handler = Box::new(|_, _, cx| cx.defer(|cx| cx.quit()));
         self.guard_close(panes, "window", window, cx, then);
@@ -1122,6 +1144,8 @@ impl Workspace {
             }
             Action::Fullscreen => window.toggle_fullscreen(),
             Action::Quit => self.quit(window, cx),
+            Action::CheckUpdates => crate::updater::check(true, cx),
+            Action::RestartToUpdate => self.restart_to_update(window, cx),
             _ => {
                 let list = self.tabs.list();
                 if let Some(id) = action.tab_index().and_then(|i| list.get(i.min(list.len() - 1))).map(|t| t.id) {
