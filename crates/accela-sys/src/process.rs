@@ -53,6 +53,12 @@ pub fn running_children(shell_pid: u32, foreground_group: Option<u32>) -> Vec<Pr
     sys::running_children(shell_pid, foreground_group)
 }
 
+/// Whether another process runs the program at `exe`: an update would have to end it.
+#[cfg(windows)]
+pub fn others_running(exe: &std::path::Path) -> bool {
+    sys::others_running(exe)
+}
+
 /// The current directory of a process. `None` on Windows, where it can't be asked for
 /// (shells there report it with OSC 7 or 9;9), if the process belongs to someone else, or
 /// if the directory no longer exists.
@@ -420,7 +426,9 @@ mod sys {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
     use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
 
     #[link(name = "ntdll", kind = "raw-dylib")]
@@ -675,6 +683,21 @@ mod sys {
 
     pub fn cwd(_: u32) -> Option<PathBuf> {
         None
+    }
+
+    fn image(process: &OwnedHandle) -> Option<String> {
+        let mut path = vec![0u16; 1024];
+        let mut len = path.len() as u32;
+        // SAFETY: `len` is the size of the buffer, and becomes that of the name.
+        let ok = unsafe { QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) };
+        (ok != 0).then(|| String::from_utf16_lossy(&path[..len as usize]))
+    }
+
+    pub fn others_running(exe: &std::path::Path) -> bool {
+        let (name, path) = (program_name(&exe.to_string_lossy()), exe.to_string_lossy().to_lowercase());
+        let others =
+            snapshot().into_iter().filter(|e| e.pid != std::process::id() && e.exe.eq_ignore_ascii_case(&name));
+        others.filter_map(|e| image(&open(e.pid)?)).any(|i| i.to_lowercase() == path)
     }
 }
 

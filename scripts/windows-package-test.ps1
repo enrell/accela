@@ -34,6 +34,32 @@ Check 'the installer was built' ($setup.Count -eq 1)
 $p = Start-Process $setup[0] -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/TASKS="contextmenu,path"' -Wait -PassThru
 Check 'the installer succeeds' ($p.ExitCode -eq 0)
 Check-Installed 'the installer'
+
+# What "Restart to update" does: the installer waits for accela to leave, then opens it again.
+# A process that takes a while to end stands for the accela that is leaving.
+$leaving = Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 20' -PassThru
+$state = Join-Path $env:TEMP "accela-update-$PID"
+New-Item -ItemType Directory -Force $state | Out-Null
+$env:ACCELA_STATE_DIR = $state
+$env:ACCELA_CONFIG = Join-Path $state 'config'
+$env:ACCELA_INSTANCE = "update-$PID"
+$p = Start-Process $setup[0] -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+    "/WAITPID=$($leaving.Id)", '/RELAUNCH=1'
+# Asked for now, or the exit code is lost.
+$null = $p.Handle
+Check 'the update finishes' ($p.WaitForExit(120000))
+Check 'the update waited for accela to leave' $leaving.HasExited
+Check 'the update succeeds' ($p.ExitCode -eq 0)
+$end = (Get-Date).AddSeconds(30)
+do {
+    Start-Sleep -Milliseconds 200
+    $running = @(Get-Process accela -ErrorAction SilentlyContinue | Where-Object Path -eq "$dir\accela.exe")
+} while (-not $running -and (Get-Date) -lt $end)
+Check 'the update opens accela again' ($running.Count -ge 1)
+$running | Stop-Process
+$running | Wait-Process -Timeout 15
+Remove-Item Env:ACCELA_STATE_DIR, Env:ACCELA_CONFIG, Env:ACCELA_INSTANCE
+Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
 Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES' -Wait
 Check-Gone 'the uninstaller'
 

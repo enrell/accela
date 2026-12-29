@@ -53,6 +53,8 @@ pub struct Config {
 
     pub restore_session: bool,
     pub keep_running: bool,
+    pub tray: bool,
+    pub auto_update: bool,
     pub resume_programs: bool,
     pub launch: LaunchMode,
     pub confirm_close: bool,
@@ -101,6 +103,8 @@ impl Default for Config {
             sticky_command: true,
             restore_session: true,
             keep_running: false,
+            tray: true,
+            auto_update: true,
             resume_programs: false,
             launch: LaunchMode::Tab,
             confirm_close: true,
@@ -464,6 +468,13 @@ pub static SETTINGS: &[Setting] = &[
         keep_running,
         "Keep running when closed",
         "Closing hides the window (Linux: minimizes it) and programs go on. Open accela again to return; Quit ends it"
+    ),
+    boolean!(Behavior, tray, "Tray icon", "Windows: an icon by the clock that brings accela back and can quit it"),
+    boolean!(
+        Behavior,
+        auto_update,
+        "Automatic updates",
+        "Look for new releases on GitHub. The Windows installer's copy downloads them and installs them when you quit"
     ),
     boolean!(
         Behavior,
