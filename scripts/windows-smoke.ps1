@@ -85,7 +85,8 @@ try {
     Wait-For 'typing to reach the shell' 20 { Test-Path $proof }
 
     Set-Clipboard -Value 'before accela copied'
-    Send-Keys '^+%a^+c'
+    Send-Keys '^+%a'
+    Send-Keys '^+c'
     Wait-For 'Ctrl+Shift+C copies the selected terminal text' 10 {
         (Get-Clipboard -Raw) -like '*echo hello*'
     }
