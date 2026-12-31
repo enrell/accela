@@ -286,9 +286,11 @@ impl Workspace {
                 app::save_session_soon(cx);
                 cx.notify();
             }
-            TerminalEvent::Bell => {
+            TerminalEvent::Bell | TerminalEvent::AgentDone => {
                 if !watching {
-                    self.badges.insert(tab, Badge::Bell);
+                    let badge =
+                        if matches!(ev, TerminalEvent::AgentDone) { Badge::Done { ok: true } } else { Badge::Bell };
+                    self.badges.insert(tab, badge);
                     cx.notify();
                 }
             }
@@ -1209,7 +1211,8 @@ impl Workspace {
             }
             return;
         }
-        if action.info().level == Level::Window {
+        // Copy the active terminal's selection even when a sidebar control has keyboard focus.
+        if action.info().level == Level::Window || action == Action::Copy && self.menu.is_none() {
             self.run(action, window, cx);
             cx.stop_propagation();
         }

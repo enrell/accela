@@ -10,7 +10,7 @@ mod mouse;
 mod paint;
 mod send_image;
 
-pub use info::{PaneInfo, Status};
+pub use info::{AgentStatus, PaneInfo, Status};
 pub use keyboard::Input;
 pub use mouse::open_link;
 
@@ -58,6 +58,7 @@ pub enum TerminalEvent {
     /// Something in [`PaneInfo`] changed.
     Info,
     Bell,
+    AgentDone,
     CommandDone {
         command: String,
         exit: Option<i32>,
@@ -528,6 +529,14 @@ impl TerminalView {
             Event::Clipboard { target: 'p', data } => app::write_primary(cx, data),
             Event::Clipboard { data, .. } => app::write_clipboard(cx, data),
             Event::Notify { title, body } => {
+                let info = self.make_info();
+                let event = match (info.icon, body.as_str()) {
+                    ("agent-codex", "Agent turn complete") | ("agent-opencode", "Session done") => {
+                        TerminalEvent::AgentDone
+                    }
+                    _ => TerminalEvent::Bell,
+                };
+                cx.emit(event);
                 let title = if title.is_empty() { self.info.title.clone() } else { title };
                 accela_sys::notify::notify(&title, &body);
             }

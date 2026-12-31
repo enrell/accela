@@ -84,6 +84,12 @@ try {
     Send-Keys "echo hello > `"$typed`"{ENTER}"
     Wait-For 'typing to reach the shell' 20 { Test-Path $proof }
 
+    Set-Clipboard -Value 'before accela copied'
+    Send-Keys '^+%a^+c'
+    Wait-For 'Ctrl+Shift+C copies the selected terminal text' 10 {
+        (Get-Clipboard -Raw) -like '*echo hello*'
+    }
+
     # A second launch hands over to the first and leaves.
     $second = Start-Process $Exe -PassThru -ArgumentList '-d', 'C:\Windows' -RedirectStandardError (Join-Path $Out 'second.txt')
     try {

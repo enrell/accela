@@ -105,6 +105,21 @@ fn enter(cx: &mut VisualTestContext, line: &str) {
 }
 
 #[gpui::test]
+fn ctrl_shift_c_copies_the_terminal_selection(cx: &mut TestAppContext) {
+    let (ws, cx) = open(cx, "copy_on_select = false");
+    let pane = focused(&ws, cx);
+    enter(cx, "echo accela-copy-test");
+    wait_until(cx, &ws, "echo output", |w, cx| {
+        w.view(pane).unwrap().read(cx).screen_text().iter().any(|line| line.trim() == "accela-copy-test")
+    });
+    ws.update_in(cx, |w, window, cx| w.run(Action::SelectAll, window, cx));
+    cx.update(|_, cx| app::write_clipboard(cx, "before copying".into()));
+    cx.simulate_keystrokes("ctrl-shift-c");
+    let contents = cx.update(|_, cx| app::read_clipboard(cx)).unwrap();
+    assert!(contents.lines().any(|line| line.trim() == "accela-copy-test"));
+}
+
+#[gpui::test]
 fn tabs_open_switch_and_move(cx: &mut TestAppContext) {
     let (ws, cx) = open(cx, "");
     assert_eq!(state(&ws, cx), (vec![1], 0));

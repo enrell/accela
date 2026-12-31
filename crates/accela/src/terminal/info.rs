@@ -20,6 +20,13 @@ pub enum Status {
     Running,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Working,
+    Ready,
+    Attention,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PaneInfo {
     pub title: String,
@@ -30,10 +37,35 @@ pub struct PaneInfo {
     pub host: Option<String>,
     pub branch: Option<String>,
     pub status: Status,
+    pub agent_status: Option<AgentStatus>,
     pub progress: Option<Progress>,
 }
 
 impl PaneInfo {
+    /// Codex puts its activity before the project or thread title. When the spinner goes away
+    /// and the title stays the same, Codex is ready for input again.
+    fn read_codex_activity(&mut self, previous: &Self) {
+        if self.icon != "agent-codex" {
+            return;
+        }
+        let title = self.title.as_str();
+        let (status, name) = if let Some(name) =
+            title.strip_prefix(|c: char| "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".contains(c)).and_then(|tail| tail.strip_prefix(' '))
+        {
+            (AgentStatus::Working, name)
+        } else if let Some(name) =
+            title.strip_prefix("[ ! ] Action Required").or_else(|| title.strip_prefix("[ . ] Action Required"))
+        {
+            (AgentStatus::Attention, name.trim_start_matches([' ', '|']))
+        } else if previous.icon == self.icon && previous.title == title && previous.agent_status.is_some() {
+            (AgentStatus::Ready, title)
+        } else {
+            return;
+        };
+        self.agent_status = Some(status);
+        self.title = if name.is_empty() { "Codex".into() } else { name.into() };
+    }
+
     /// The directory, if it's one on this machine.
     pub fn local_cwd(&self) -> Option<String> {
         self.cwd.clone().filter(|_| self.host.is_none())
@@ -133,7 +165,9 @@ pub(super) fn is_local(host: &str) -> bool {
 
 /// The icon for a program, by name.
 fn program_icon(name: &str) -> Option<&'static str> {
-    Some(match name.trim_end_matches(".exe") {
+    let name = name.to_ascii_lowercase();
+    let stem = name.rsplit_once('.').filter(|(_, ext)| matches!(*ext, "exe" | "cmd" | "bat" | "ps1"));
+    Some(match stem.map_or(name.as_str(), |(stem, _)| stem) {
         "vim" | "nvim" | "vi" | "view" | "gvim" | "neovim" => "vim",
         "nano" | "micro" | "hx" | "helix" | "emacs" | "kak" => "pencil",
         "git" | "lazygit" | "tig" | "gh" | "gitui" | "jj" | "glab" => "git",
@@ -143,7 +177,15 @@ fn program_icon(name: &str) -> Option<&'static str> {
         "docker" | "podman" | "docker-compose" | "lazydocker" => "docker",
         "kubectl" | "k9s" | "helm" | "terraform" | "tofu" | "ansible" => "container",
         "ssh" | "mosh" | "mosh-client" | "sftp" | "scp" | "rsync" => "server",
-        "claude" | "codex" | "aider" | "gemini" | "opencode" | "goose" | "amp" | "grok" => "bot",
+        "claude" => "agent-claude",
+        "codex" => "agent-codex",
+        "opencode" => "agent-opencode",
+        "gemini" => "agent-gemini",
+        "copilot" => "agent-copilot",
+        "goose" => "agent-goose",
+        "grok" => "agent-grok",
+        "amp" => "agent-amp",
+        "aider" => "bot",
         "htop" | "btop" | "top" | "btm" | "glances" | "nvtop" | "ntop" => "activity",
         "psql" | "mysql" | "sqlite3" | "redis-cli" | "mongosh" | "pgcli" | "duckdb" => "database",
         "make" | "ninja" | "cmake" | "just" | "gradle" | "mvn" | "bazel" | "go" | "dotnet" | "msbuild" => "box",
@@ -179,7 +221,7 @@ fn git_state(s: git::GitState) -> &'static str {
 
 /// The program a command line runs, skipping `sudo`, `env` and `VAR=value` prefixes.
 fn program_of(command: &str) -> &str {
-    let mut words = command.split_whitespace().skip_while(|w| {
+    let mut words = command.trim_start().trim_start_matches("& ").split_whitespace().skip_while(|w| {
         matches!(*w, "sudo" | "doas" | "env" | "time" | "nohup" | "exec" | "command" | "builtin")
             || w.split_once('=')
                 .is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c == '_' || c.is_alphanumeric()))
@@ -246,6 +288,7 @@ impl TerminalView {
             let name = program_of(&cmd[0]).to_string();
             info.icon = program_icon(&name).unwrap_or("terminal");
             info.title = if self.shell_title.is_empty() { name } else { self.shell_title.clone() };
+            info.read_codex_activity(&self.info);
             return info;
         }
         if running {
@@ -254,6 +297,7 @@ impl TerminalView {
                 command.map(program_of).and_then(program_icon).or(program.and_then(program_icon)).unwrap_or("play");
             let title = self.program_title.as_deref().or(command.and_then(|c| c.lines().next())).or(program);
             info.title = title.unwrap_or_default().chars().take(120).collect();
+            info.read_codex_activity(&self.info);
         }
         if info.title.is_empty() {
             info.icon = if info.host.is_some() { "server" } else { shell_icon(self.shell) };
@@ -351,19 +395,38 @@ mod tests {
             assert_eq!(program_of(cmd), program, "{cmd}");
         }
         assert_eq!(program_icon("git.exe"), Some("git"));
+        assert_eq!(program_icon(program_of(r"& C:\bin\Claude.CMD --continue")), Some("agent-claude"));
+        assert_eq!(program_icon("CODEX.EXE"), Some("agent-codex"));
+        assert_eq!(program_icon("opencode"), Some("agent-opencode"));
     }
 
     #[test]
     fn every_icon_exists() {
         for name in [
-            "vim", "nano", "git", "npm", "pip", "cargo", "docker", "k9s", "ssh", "claude", "top", "psql", "make",
-            "apt", "man", "tmux", "wsl",
+            "vim", "nano", "git", "npm", "pip", "cargo", "docker", "k9s", "ssh", "claude", "codex", "opencode",
+            "gemini", "copilot", "goose", "grok", "amp", "aider", "top", "psql", "make", "apt", "man", "tmux", "wsl",
         ] {
             assert!(crate::assets::has_icon(program_icon(name).unwrap()), "{name}");
         }
         for icon in ["play", "server", "terminal", "fish", "powershell", "bash", "nushell", "linux"] {
             assert!(crate::assets::has_icon(icon), "{icon}");
         }
+    }
+
+    #[test]
+    fn codex_spinner_gives_way_to_ready() {
+        let info = |title: &str| PaneInfo { icon: "agent-codex", title: title.into(), ..Default::default() };
+        let mut working = info("⠋ accela");
+        working.read_codex_activity(&info("accela"));
+        assert_eq!(working.agent_status, Some(AgentStatus::Working));
+        assert_eq!(working.title, "accela");
+        let mut ready = info("accela");
+        ready.read_codex_activity(&working);
+        assert_eq!(ready.agent_status, Some(AgentStatus::Ready));
+        let mut attention = info("[ ! ] Action Required | accela");
+        attention.read_codex_activity(&working);
+        assert_eq!(attention.agent_status, Some(AgentStatus::Attention));
+        assert_eq!(attention.title, "accela");
     }
 
     #[test]

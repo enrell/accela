@@ -7,7 +7,7 @@ use crate::config::{Side, SidebarMode};
 use crate::menu::Menu;
 use crate::skin::Skin;
 use crate::tabs::{Group, GroupId, Place, Tab, TabId};
-use crate::terminal::Status;
+use crate::terminal::{AgentStatus, Status};
 use crate::ui;
 use crate::workspace::{Badge, RAIL_SNAP, RAIL_WIDTH, RenameTarget, Workspace};
 use accela_vt::ProgressState;
@@ -427,18 +427,25 @@ impl Workspace {
         let label = tab.color.and_then(|c| skin.label(&scheme, c));
         let tint = label.unwrap_or(if active { skin.accent } else { skin.muted });
         let running = self.tab_status(id, cx) == Status::Running;
-        let panes = tab.root.leaves().len();
-        let badge = self.badges.get(&id).copied();
+        let panes = tab.root.leaves();
+        let agent = std::iter::once(&info)
+            .chain(panes.iter().filter_map(|&pane| self.info(pane, cx)))
+            .find(|info| info.icon.starts_with("agent-"));
+        let icon = agent.map_or(info.icon, |agent| agent.icon);
+        let live = match agent.and_then(|agent| agent.agent_status) {
+            Some(AgentStatus::Working) => Some(("Working", "loader", skin.muted)),
+            Some(AgentStatus::Ready) => Some(("Ready", "check", skin.muted)),
+            Some(AgentStatus::Attention) => Some(("Attention", "bell", skin.warn)),
+            None => None,
+        };
+        let status = match self.badges.get(&id) {
+            Some(Badge::Bell) => live.or(Some(("Attention", "bell", skin.warn))),
+            Some(Badge::Done { ok: true }) => Some(("Done", "check", skin.muted)),
+            Some(Badge::Done { ok: false }) => Some(("Failed", "x", skin.error)),
+            None => live,
+        };
         let (hover, accent) = (skin.hover, skin.accent);
 
-        // What to say about the tab at a glance, most important first.
-        let status: Option<AnyElement> = match (badge, running) {
-            (Some(Badge::Bell), _) => Some(ui::icon("bell", 13.0, skin.warn).into_any_element()),
-            (Some(Badge::Done { ok: true }), _) => Some(ui::icon("check", 13.0, skin.ok).into_any_element()),
-            (Some(Badge::Done { ok: false }), _) => Some(ui::icon("x", 13.0, skin.error).into_any_element()),
-            (None, true) => Some(div().size(px(6.0)).rounded_full().bg(skin.accent).into_any_element()),
-            (None, false) => None,
-        };
         let progress = info.progress.map(|p| {
             let (color, share) = match p.state {
                 ProgressState::Error => (skin.error, p.percent),
@@ -457,10 +464,9 @@ impl Workspace {
                 .child(div().h_full().rounded_full().w(relative(share as f32 / 100.0)).bg(color))
         });
 
-        let dragged = DraggedTab { id, index, title: title.clone(), icon: info.icon };
+        let dragged = DraggedTab { id, index, title: title.clone(), icon };
         let base = div()
             .id(("tab", id))
-            .group("tab")
             .relative()
             .flex()
             .flex_none()
@@ -508,12 +514,17 @@ impl Workspace {
             }));
 
         if rail {
-            let tip = match info.subtitle(&title) {
-                s if s.is_empty() => title.clone(),
-                s => format!("{title}  ·  {s}").into(),
-            };
+            let mut tip = title.to_string();
+            let subtitle = info.subtitle(&title);
+            for part in [status.map_or("", |(label, _, _)| label), &subtitle] {
+                if !part.is_empty() {
+                    tip.push_str("  ·  ");
+                    tip.push_str(part);
+                }
+            }
             // Idle shells all have the same icon: two letters of the title tell them apart.
-            let letters = (!running && info.host.is_none()).then(|| initials(&title)).flatten();
+            let letters =
+                (!running && info.host.is_none() && !icon.starts_with("agent-")).then(|| initials(&title)).flatten();
             return base
                 .h(px(38.0))
                 .justify_center()
@@ -525,9 +536,11 @@ impl Workspace {
                         .text_color(tint)
                         .child(l)
                         .into_any_element(),
-                    None => ui::icon(info.icon, 17.0, tint).into_any_element(),
+                    None => ui::icon(icon, 17.0, tint).into_any_element(),
                 })
-                .children(status.map(|s| div().absolute().top(px(5.0)).right(px(5.0)).child(s)))
+                .children(status.map(|(_, icon, color)| {
+                    div().absolute().top(px(5.0)).right(px(5.0)).child(ui::icon(icon, 11.0, color))
+                }))
                 .children(number.map(|n| number_badge(n, skin).absolute().bottom(px(3.0)).right(px(3.0))))
                 .children(progress)
                 .into_any_element();
@@ -538,7 +551,9 @@ impl Workspace {
         let subtitle = info.subtitle(&title);
         // Names are cut to fit: the whole of them on hover.
         let mut full = title.to_string();
-        for line in [info.path(), info.branch.clone().unwrap_or_default()] {
+        for line in
+            [info.path(), info.branch.clone().unwrap_or_default(), status.map_or_else(String::new, |s| s.0.into())]
+        {
             if !line.is_empty() && line != full {
                 full = format!("{full}\n{line}");
             }
@@ -556,24 +571,11 @@ impl Workspace {
             None => div().truncate().child(title).into_any_element(),
         };
         let details = config.sidebar_details && (!subtitle.is_empty() || info.branch.is_some());
-        let close = div()
-            .id("close")
-            .invisible()
-            .group_hover("tab", |s| s.visible())
-            .size(px(18.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(5.0))
-            .hover(move |s| s.bg(hover))
-            .child(ui::icon("x", 13.0, skin.muted))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, window, cx| this.ask_close_tab(id, window, cx)));
         base.when(!editing, |d| d.tooltip(ui::tip(full, None)))
             .px(px(10.0))
             .py(px(if details { 7.0 } else { 8.0 }))
             .gap(px(10.0))
-            .child(ui::icon(info.icon, 16.0, tint))
+            .child(ui::icon(icon, 16.0, tint))
             .child(
                 div()
                     .flex_1()
@@ -589,7 +591,7 @@ impl Workspace {
                             .when(!active, |d| d.text_color(skin.muted))
                             // The field has no width of its own: it takes the row.
                             .child(div().min_w_0().flex_shrink().when(editing, |d| d.flex_1()).child(name))
-                            .when(panes > 1 && !editing, |d| d.child(pane_count(panes, skin))),
+                            .when(panes.len() > 1 && !editing, |d| d.child(pane_count(panes.len(), skin))),
                     )
                     .when(details, |d| {
                         d.child(
@@ -615,21 +617,10 @@ impl Workspace {
                         )
                     }),
             )
-            // Status and close button share a slot: hovering swaps them.
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .size(px(18.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(match number {
-                        Some(n) => number_badge(n, skin).into_any_element(),
-                        None => div().group_hover("tab", |s| s.invisible()).children(status).into_any_element(),
-                    })
-                    .child(div().absolute().inset_0().child(close)),
+            .children(
+                status.map(|(label, _, color)| div().flex_none().text_size(px(11.0)).text_color(color).child(label)),
             )
+            .children(number.map(|n| number_badge(n, skin)))
             .children(progress)
             .into_any_element()
     }
